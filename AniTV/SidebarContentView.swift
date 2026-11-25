@@ -368,7 +368,7 @@ private struct SidebarDetailView: View {
         Group {
             switch selectedCategory ?? .home {
             case .search:
-                SearchPlaceholderView(
+                SearchView(
                     columnVisibility: $columnVisibility,
                     openAnimeDetail: openAnimeDetail
                 )
@@ -393,61 +393,6 @@ private struct SidebarDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
-
-private struct SearchPlaceholderView: View {
-    @Binding var columnVisibility: NavigationSplitViewVisibility
-    let openAnimeDetail: (Int) -> Void
-    @State private var bgmIDText = ""
-
-    private var parsedBgmID: Int? {
-        let trimmed = bgmIDText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Int(trimmed), value > 0 else { return nil }
-        return value
-    }
-
-    var body: some View {
-        VStack(spacing: 24) {
-            ContentUnavailableView(
-                "按 BGM ID 跳转",
-                systemImage: "magnifyingglass",
-                description: Text("输入番剧的 bgmId，确认后直接打开详情页。")
-            )
-
-            VStack(spacing: 16) {
-                TextField("例如：515759", text: $bgmIDText)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(.white.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .keyboardType(.numberPad)
-                    .frame(maxWidth: 424)
-
-                if let bgmID = parsedBgmID {
-                    Button {
-                        openAnimeDetail(bgmID)
-                    } label: {
-                        Label("确认并打开详情", systemImage: "arrow.right.circle.fill")
-                            .frame(minWidth: 260)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else {
-                    Label("请输入有效的正整数 bgmId", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Button("打开侧边栏") {
-                columnVisibility = .all
-            }
-            .buttonStyle(.bordered)
-        }
-        .padding()
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
 
 struct ProfileSwitcherView: View {
     @Environment(\.dismiss) private var dismiss

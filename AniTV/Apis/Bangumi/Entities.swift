@@ -168,7 +168,7 @@ struct SubjectRating: Codable, Sendable {
         try container.encode(total, forKey: .total)
     }
 
-    init(rank: Int, count: [String: Int]? = nil, score: Double, total: Int) {
+    nonisolated init(rank: Int, count: [String: Int]? = nil, score: Double, total: Int) {
         self.rank = rank
         self.count = count
         self.score = score
@@ -442,5 +442,252 @@ struct BgmEpisodeInfo: Codable, Sendable, Hashable {
         self.comment = comment
         self.desc = desc
         self.disc = disc
+    }
+}
+
+// MARK: - Search Subjects (POST /v0/search/subjects)
+
+enum BangumiSearchSort: String, CaseIterable, Identifiable, Codable, Sendable {
+    case match
+    case heat
+    case rank
+    case score
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .match:
+            return "匹配度"
+        case .heat:
+            return "热度"
+        case .rank:
+            return "排名"
+        case .score:
+            return "评分"
+        }
+    }
+}
+
+struct BangumiSearchSubjectsFilter: Encodable, Sendable {
+    let type: [Int]?
+    let tag: [String]?
+    let airDate: [String]?
+    let rating: [String]?
+    let rank: [String]?
+    let nsfw: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case tag
+        case airDate = "air_date"
+        case rating
+        case rank
+        case nsfw
+    }
+
+    init(
+        type: [Int]? = [2],
+        tag: [String]? = nil,
+        airDate: [String]? = nil,
+        rating: [String]? = nil,
+        rank: [String]? = nil,
+        nsfw: Bool? = false
+    ) {
+        self.type = type
+        self.tag = tag
+        self.airDate = airDate
+        self.rating = rating
+        self.rank = rank
+        self.nsfw = nsfw
+    }
+
+    nonisolated func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(type, forKey: .type)
+        try container.encodeIfPresent(tag, forKey: .tag)
+        try container.encodeIfPresent(airDate, forKey: .airDate)
+        try container.encodeIfPresent(rating, forKey: .rating)
+        try container.encodeIfPresent(rank, forKey: .rank)
+        try container.encodeIfPresent(nsfw, forKey: .nsfw)
+    }
+}
+
+struct BangumiSearchSubjectsRequest: Encodable, Sendable {
+    let keyword: String
+    let sort: BangumiSearchSort
+    let filter: BangumiSearchSubjectsFilter?
+
+    enum CodingKeys: String, CodingKey {
+        case keyword
+        case sort
+        case filter
+    }
+
+    nonisolated func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(keyword, forKey: .keyword)
+        try container.encode(sort, forKey: .sort)
+        try container.encodeIfPresent(filter, forKey: .filter)
+    }
+}
+
+struct BangumiSearchSubjectDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let type: Int
+    let name: String
+    let nameCN: String
+    let date: String?
+    let platform: String?
+    let summary: String
+    let image: String?
+    let images: SubjectImages?
+    let rating: SubjectRating
+    let eps: Int?
+    let totalEpisodes: Int?
+    let nsfw: Bool
+
+    var displayTitle: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCN.isEmpty {
+            return trimmedCN
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var posterURL: URL? {
+        let candidates = [images?.large, images?.common, images?.medium, image]
+        for candidate in candidates {
+            guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  let url = URL(string: trimmed) else {
+                continue
+            }
+            return url
+        }
+        return nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case type
+        case name
+        case nameCN = "name_cn"
+        case date
+        case platform
+        case summary
+        case image
+        case images
+        case rating
+        case eps
+        case totalEpisodes = "total_episodes"
+        case nsfw
+    }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 2
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.date = try? container.decodeIfPresent(String.self, forKey: .date)
+        self.platform = try? container.decodeIfPresent(String.self, forKey: .platform)
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+        self.image = try? container.decodeIfPresent(String.self, forKey: .image)
+        self.images = try? container.decodeIfPresent(SubjectImages.self, forKey: .images)
+        self.rating = (try? container.decode(SubjectRating.self, forKey: .rating)) ?? SubjectRating(rank: 0, score: 0, total: 0)
+        self.eps = try? container.decodeIfPresent(Int.self, forKey: .eps)
+        self.totalEpisodes = try? container.decodeIfPresent(Int.self, forKey: .totalEpisodes)
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+    }
+
+    nonisolated func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(type, forKey: .type)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(platform, forKey: .platform)
+        try container.encode(summary, forKey: .summary)
+        try container.encodeIfPresent(image, forKey: .image)
+        try container.encodeIfPresent(images, forKey: .images)
+        try container.encode(rating, forKey: .rating)
+        try container.encodeIfPresent(eps, forKey: .eps)
+        try container.encodeIfPresent(totalEpisodes, forKey: .totalEpisodes)
+        try container.encode(nsfw, forKey: .nsfw)
+    }
+
+    init(
+        id: Int,
+        type: Int = 2,
+        name: String,
+        nameCN: String = "",
+        date: String? = nil,
+        platform: String? = nil,
+        summary: String = "",
+        image: String? = nil,
+        images: SubjectImages? = nil,
+        rating: SubjectRating = SubjectRating(rank: 0, score: 0, total: 0),
+        eps: Int? = nil,
+        totalEpisodes: Int? = nil,
+        nsfw: Bool = false
+    ) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.nameCN = nameCN
+        self.date = date
+        self.platform = platform
+        self.summary = summary
+        self.image = image
+        self.images = images
+        self.rating = rating
+        self.eps = eps
+        self.totalEpisodes = totalEpisodes
+        self.nsfw = nsfw
+    }
+}
+
+struct BangumiSearchSubjectsResponseDTO: Codable, Sendable {
+    let data: [BangumiSearchSubjectDTO]
+    let total: Int
+    let limit: Int?
+    let offset: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case data
+        case total
+        case limit
+        case offset
+    }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedData = (try? container.decodeIfPresent([BangumiSearchSubjectDTO].self, forKey: .data)) ?? []
+        self.data = decodedData
+        self.total = (try? container.decode(Int.self, forKey: .total)) ?? decodedData.count
+        self.limit = try? container.decodeIfPresent(Int.self, forKey: .limit)
+        self.offset = try? container.decodeIfPresent(Int.self, forKey: .offset)
+    }
+
+    nonisolated func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(data, forKey: .data)
+        try container.encode(total, forKey: .total)
+        try container.encodeIfPresent(limit, forKey: .limit)
+        try container.encodeIfPresent(offset, forKey: .offset)
+    }
+
+    init(
+        data: [BangumiSearchSubjectDTO],
+        total: Int,
+        limit: Int? = nil,
+        offset: Int? = nil
+    ) {
+        self.data = data
+        self.total = total
+        self.limit = limit
+        self.offset = offset
     }
 }

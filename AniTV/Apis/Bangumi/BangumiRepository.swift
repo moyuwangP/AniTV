@@ -362,6 +362,45 @@ struct BangumiRepository {
         )
     }
 
+    /// 搜索条目
+    /// POST /v0/search/subjects
+    func searchSubjects(
+        keyword: String,
+        sort: BangumiSearchSort = .match,
+        types: [Int] = [2],
+        nsfw: Bool? = false,
+        limit: Int = 20,
+        offset: Int = 0
+    ) async throws -> BangumiSearchSubjectsResponseDTO {
+        let resolvedLimit = max(1, min(limit, 20))
+        let resolvedOffset = max(0, offset)
+        let payload = BangumiSearchSubjectsRequest(
+            keyword: keyword,
+            sort: sort,
+            filter: BangumiSearchSubjectsFilter(
+                type: types.isEmpty ? nil : types,
+                nsfw: nsfw
+            )
+        )
+
+        var headers = jsonHeaders()
+        if nsfw != false, let credentials = try? await currentBangumiCredentials() {
+            headers = jsonAuthHeaders(accessToken: credentials.accessToken)
+        }
+
+        return try await client.request(
+            BangumiSearchSubjectsResponseDTO.self,
+            method: "POST",
+            url: BangumiAPI.pub.build("v0/search/subjects"),
+            queryItems: [
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
+            ],
+            headers: headers,
+            body: try JSONEncoder().encode(payload)
+        )
+    }
+
     func fetchLargeImages(subjectIDs: [Int]) async throws -> [Int: String] {
         guard !subjectIDs.isEmpty else { return [:] }
 

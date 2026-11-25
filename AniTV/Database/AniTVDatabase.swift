@@ -14,6 +14,20 @@ enum AniTVDatabase {
         let database = try DatabaseQueue(path: databaseURL.path)
 
         var migrator = DatabaseMigrator()
+        registerAllMigrations(in: &migrator)
+        try migrator.migrate(database)
+        return database
+    }
+
+    nonisolated static func makeInMemoryDatabase() throws -> DatabaseQueue {
+        let database = try DatabaseQueue()
+        var migrator = DatabaseMigrator()
+        registerAllMigrations(in: &migrator)
+        try migrator.migrate(database)
+        return database
+    }
+
+    private nonisolated static func registerAllMigrations(in migrator: inout DatabaseMigrator) {
         registerSystemSettingsMigrations(in: &migrator)
         registerMediaSourceMigrations(in: &migrator)
         registerBangumiDataMigrations(in: &migrator)
@@ -25,8 +39,7 @@ enum AniTVDatabase {
         registerLocalEpisodeWatchStateMigrations(in: &migrator)
         registerCachedUserCollectionsMigrations(in: &migrator)
         registerTMDBEpisodeStillCacheMigrations(in: &migrator)
-        try migrator.migrate(database)
-        return database
+        registerSearchHistoryMigrations(in: &migrator)
     }
 
     private static func databaseURL() throws -> URL {
