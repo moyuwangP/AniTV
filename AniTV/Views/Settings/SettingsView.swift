@@ -48,6 +48,7 @@ struct SettingsView: View {
     @State private var isRememberDanmakuState: Bool = true
     @State private var isHlsAdFilterEnabled: Bool = LocalHlsPlaybackPreparer.isEnabled
     @State private var subscriptionURLString: String = MediaSourceConfigLoader.defaultSubscriptionURL.absoluteString
+    @State private var nsfwDisplayMode: NSFWDisplayMode = .off
 
     private enum BangumiOAuthConfig {
         static let clientID = AppConfig.bangumiOAuthClientID
@@ -487,6 +488,48 @@ struct SettingsView: View {
                     .frame(height: 76)
                 }
                 .focused($focusedSubpageItem, equals: "profile_logout")
+
+                Text("内容偏好")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.top, 10)
+
+                Menu {
+                    Picker("NSFW 内容", selection: Binding(
+                        get: { nsfwDisplayMode },
+                        set: { newMode in
+                            guard newMode != nsfwDisplayMode else { return }
+                            nsfwDisplayMode = newMode
+                            Task {
+                                try? await AniTVDatabase.setNSFWDisplayMode(newMode, in: database)
+                            }
+                        }
+                    )) {
+                        ForEach(NSFWDisplayMode.allCases) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                } label: {
+                    SettingsRowContent {
+                        HStack {
+                            Text("NSFW 内容")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            HStack(spacing: 10) {
+                                Text(nsfwDisplayMode.displayTitle)
+                                    .font(.headline.weight(.semibold))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 16, weight: .semibold))
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                }
+                .buttonStyle(CleanButtonStyle())
+                .focused($focusedSubpageItem, equals: "profile_nsfw_mode")
             } else {
                 Text("账号状态")
                     .font(.body)
@@ -716,6 +759,11 @@ struct SettingsView: View {
             isRememberDanmakuState = try await AniTVDatabase.isRememberDanmakuStateEnabled(in: database)
             UserDefaults.standard.set(isRememberDanmakuState, forKey: AniTVDatabase.rememberDanmakuStateSettingKey)
             isHlsAdFilterEnabled = LocalHlsPlaybackPreparer.isEnabled
+            if currentProfile?.isAuthenticated == true {
+                nsfwDisplayMode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+            } else {
+                nsfwDisplayMode = .off
+            }
         } catch {
             print("[SettingsView] Failed to load settings: \(error)")
         }

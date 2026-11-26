@@ -233,7 +233,7 @@ final class SearchTests: XCTestCase {
         await coordinator.suspend(keyword: "葬送的")
 
         let store = SearchStore(
-            searchExecutor: { keyword, _, _, _ in
+            searchExecutor: { keyword, _, _, _, _, _, _ in
                 try await coordinator.execute(keyword: keyword)
             },
             defaultDebounceMilliseconds: 0
@@ -284,7 +284,7 @@ final class SearchTests: XCTestCase {
         ]
 
         let store = SearchStore(
-            searchExecutor: { keyword, _, _, _ in
+            searchExecutor: { keyword, _, _, _, _, _, _ in
                 if keyword == "11" {
                     return SearchSubjectsPage(
                         items: [],
@@ -365,7 +365,7 @@ final class SearchTests: XCTestCase {
 
         let executor = SuspendedExecutor()
         let store = SearchStore(
-            searchExecutor: { _, _, _, _ in
+            searchExecutor: { _, _, _, _, _, _, _ in
                 await executor.execute()
             },
             defaultDebounceMilliseconds: 0
@@ -401,5 +401,240 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(store.suggestions, ["芙莉莲", "孤独摇滚"])
         XCTAssertEqual(store.activeSuggestionStrings, ["芙莉莲", "孤独摇滚"])
         XCTAssertTrue(store.isShowingHistorySuggestions)
+    }
+
+    func testSearchDateFilterDisplayTitlesAndAirDateRanges() {
+        let wholeYear = SearchDateFilter(year: 2024, quarter: nil)
+        XCTAssertEqual(wholeYear.displayTitle, "2024")
+        XCTAssertEqual(wholeYear.airDateFilters, [">=2024-01-01", "<2025-01-01"])
+
+        let q1 = SearchDateFilter(year: 2024, quarter: .q1)
+        XCTAssertEqual(q1.displayTitle, "2024 Q1")
+        XCTAssertEqual(q1.airDateFilters, [">=2023-12-01", "<2024-03-01"])
+
+        let q2 = SearchDateFilter(year: 2024, quarter: .q2)
+        XCTAssertEqual(q2.displayTitle, "2024 Q2")
+        XCTAssertEqual(q2.airDateFilters, [">=2024-03-01", "<2024-06-01"])
+
+        let q3 = SearchDateFilter(year: 2024, quarter: .q3)
+        XCTAssertEqual(q3.displayTitle, "2024 Q3")
+        XCTAssertEqual(q3.airDateFilters, [">=2024-06-01", "<2024-09-01"])
+
+        let q4 = SearchDateFilter(year: 2024, quarter: .q4)
+        XCTAssertEqual(q4.displayTitle, "2024 Q4")
+        XCTAssertEqual(q4.airDateFilters, [">=2024-09-01", "<2024-12-01"])
+    }
+
+    func testSearchTagGroupsAndEffectiveNSFWFilter() {
+        XCTAssertFalse(SearchTagGroup.allCases.map(\.displayTitle).contains("系列"))
+        XCTAssertFalse(SearchTagGroup.availableGroups(for: .off).contains(.rating))
+        XCTAssertFalse(SearchTagGroup.availableGroups(for: .blur).contains(.rating))
+        XCTAssertTrue(SearchTagGroup.availableGroups(for: .on).contains(.rating))
+        XCTAssertEqual(SearchTagGroup.rating.tags, [SearchTagGroup.r18Tag])
+
+        XCTAssertEqual(SearchTagGroup.effectiveNSFWFilter(mode: .off, tags: ["科幻"]), false)
+        XCTAssertNil(SearchTagGroup.effectiveNSFWFilter(mode: .blur, tags: ["科幻"]))
+        XCTAssertNil(SearchTagGroup.effectiveNSFWFilter(mode: .on, tags: ["科幻"]))
+        XCTAssertEqual(SearchTagGroup.effectiveNSFWFilter(mode: .on, tags: ["科幻", "R18"]), true)
+    }
+
+    @MainActor
+    func testNSFWDisplayModePersistenceInDatabase() async throws {
+        let database = try AniTVDatabase.makeInMemoryDatabase()
+
+        var mode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+        XCTAssertEqual(mode, .off)
+
+        try await AniTVDatabase.setNSFWDisplayMode(.blur, in: database)
+        mode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+        XCTAssertEqual(mode, .blur)
+
+        let store = SearchStore(defaultDebounceMilliseconds: 0)
+        // Without authenticated profile, SearchStore always stays .off
+        await store.loadNSFWMode(database: database)
+        XCTAssertEqual(store.nsfwMode, .off)
+
+        // With authenticated profile, SearchStore loads persisted mode
+        _ = try await AniTVDatabase.upsertCurrentUserProfile(
+            bgmUserID: 12345,
+            username: "tester",
+            nickname: "Tester",
+            avatar: nil,
+            accessToken: "token",
+            refreshToken: nil,
+            tokenType: "Bearer",
+            expiresAt: Date().addingTimeInterval(3600),
+            in: database
+        )
+        await store.loadNSFWMode(database: database)
+        XCTAssertEqual(store.nsfwMode, .blur)
+
+        try await AniTVDatabase.setNSFWDisplayMode(.on, in: database)
+        mode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+        XCTAssertEqual(mode, .on)
+        await store.loadNSFWMode(database: database)
+        XCTAssertEqual(store.nsfwMode, .on)
+
+        // Logout resets persisted mode and store back to .off
+        try await AniTVDatabase.logoutCurrentUser(in: database)
+        mode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+        XCTAssertEqual(mode, .off)
+        await store.loadNSFWMode(database: database)
+        XCTAssertEqual(store.nsfwMode, .off)
+    }
+
+    func testEncodeBangumiSearchSubjectsRequestWithDateAndTags() throws {
+        let request = BangumiSearchSubjectsRequest(
+            keyword: "",
+            sort: .heat,
+            filter: BangumiSearchSubjectsFilter(
+                type: [2],
+                tag: ["科幻", "原创"],
+                airDate: SearchDateFilter(year: 2024, quarter: .q1).airDateFilters,
+                nsfw: nil
+            )
+        )
+
+        let data = try JSONEncoder().encode(request)
+        let jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(jsonObject["keyword"] as? String, "")
+        XCTAssertEqual(jsonObject["sort"] as? String, "heat")
+
+        let filter = try XCTUnwrap(jsonObject["filter"] as? [String: Any])
+        XCTAssertEqual(filter["type"] as? [Int], [2])
+        XCTAssertEqual(filter["tag"] as? [String], ["科幻", "原创"])
+        XCTAssertEqual(filter["air_date"] as? [String], [">=2023-12-01", "<2024-03-01"])
+        XCTAssertNil(filter["nsfw"])
+    }
+
+    @MainActor
+    func testSearchStoreSupportsFilterOnlySearchCacheIsolationAndNSFWChanges() async throws {
+        struct CapturedCall: Equatable {
+            let keyword: String
+            let sort: BangumiSearchSort
+            let dateFilter: SearchDateFilter?
+            let tags: [String]
+            let nsfw: Bool?
+        }
+
+        actor CallRecorder {
+            private(set) var calls: [CapturedCall] = []
+
+            func record(_ call: CapturedCall) -> SearchSubjectsPage {
+                calls.append(call)
+                let title = [
+                    call.keyword.isEmpty ? "FILTER" : call.keyword,
+                    call.dateFilter?.displayTitle ?? "ALL",
+                    call.tags.joined(separator: "+"),
+                    call.nsfw.map { String($0) } ?? "nil"
+                ].joined(separator: "|")
+                return SearchSubjectsPage(
+                    items: [HomePosterItem(id: calls.count, title: title, posterURL: nil)],
+                    suggestions: ["建议词"],
+                    total: 1,
+                    receivedCount: 1
+                )
+            }
+
+            func allCalls() -> [CapturedCall] {
+                calls
+            }
+        }
+
+        let database = try AniTVDatabase.makeInMemoryDatabase()
+        let recorder = CallRecorder()
+        let store = SearchStore(
+            searchExecutor: { keyword, sort, dateFilter, tags, nsfw, _, _ in
+                await recorder.record(
+                    CapturedCall(
+                        keyword: keyword,
+                        sort: sort,
+                        dateFilter: dateFilter,
+                        tags: tags,
+                        nsfw: nsfw
+                    )
+                )
+            },
+            defaultDebounceMilliseconds: 0
+        )
+
+        XCTAssertFalse(store.hasActiveSearchCriteria)
+
+        let date2024 = SearchDateFilter(year: 2024, quarter: nil)
+        store.selectDateFilter(date2024)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.hasActiveSearchCriteria)
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024||false")
+
+        let date2024Q1 = SearchDateFilter(year: 2024, quarter: .q1)
+        store.selectDateFilter(date2024Q1)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024 Q1||false")
+
+        store.toggleTag("科幻")
+        while store.isLoading {
+            await Task.yield()
+        }
+        store.toggleTag("原创")
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.sortedSelectedTags, ["原创", "科幻"])
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024 Q1|原创+科幻|false")
+
+        // R18 cannot be selected when NSFW is off
+        store.toggleTag("R18")
+        XCTAssertFalse(store.selectedTags.contains("R18"))
+
+        // Switching to .on allows selecting R18 and triggers fresh nsfw=true query
+        store.applyNSFWMode(.on)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024 Q1|原创+科幻|nil")
+
+        store.toggleTag("R18")
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.selectedTags.contains("R18"))
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024 Q1|R18+原创+科幻|true")
+
+        // Switching to .blur removes R18 tag automatically and switches nsfw=nil
+        store.applyNSFWMode(.blur)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertFalse(store.selectedTags.contains("R18"))
+        XCTAssertEqual(store.results.first?.title, "FILTER|2024 Q1|原创+科幻|nil")
+
+        // Clearing tags and date returns to empty idle state
+        store.clearTags()
+        while store.isLoading {
+            await Task.yield()
+        }
+        store.selectDateFilter(nil)
+        XCTAssertFalse(store.hasActiveSearchCriteria)
+        XCTAssertTrue(store.results.isEmpty)
+
+        // With keyword active, changing filters preserves suggestions
+        store.searchTerm = "物语"
+        store.handleQueryChanged("物语", database: database)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.suggestions, ["建议词"])
+        store.selectDateFilter(date2024)
+        while store.isLoading {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.suggestions, ["建议词"])
+
+        let recordedCalls = await recorder.allCalls()
+        XCTAssertEqual(recordedCalls.count, 9)
     }
 }

@@ -22,6 +22,8 @@ extension AniTVDatabase {
     nonisolated static let defaultPlaybackSearchConcurrency = 5
     nonisolated static let bangumiOAuthRedirectURISettingKey = "bangumi_oauth_redirect_uri"
     nonisolated static let bangumiOAuthRefreshBlockedSettingKey = "bangumi_oauth_refresh_blocked"
+    nonisolated static let nsfwDisplayModeSettingKey = "profile.nsfw_display_mode"
+    nonisolated static let defaultNSFWDisplayMode: NSFWDisplayMode = .off
 
     nonisolated static let systemSettingsSchema = """
     CREATE TABLE "system_settings" (
@@ -85,6 +87,14 @@ extension AniTVDatabase {
                 key: lastDanmakuEnabledSettingKey,
                 value: defaultLastDanmakuEnabled ? "1" : "0",
                 valueType: "boolean",
+                in: db
+            )
+        }
+        migrator.registerMigration("Seed NSFW display mode setting") { db in
+            try upsertSystemSetting(
+                key: nsfwDisplayModeSettingKey,
+                value: defaultNSFWDisplayMode.rawValue,
+                valueType: "string",
                 in: db
             )
         }
@@ -346,6 +356,36 @@ extension AniTVDatabase {
                 valueType: "boolean",
                 in: db
             )
+        }
+    }
+
+    nonisolated static func nsfwDisplayMode(
+        in database: any DatabaseWriter
+    ) async throws -> NSFWDisplayMode {
+        let value = try await systemSettingValue(
+            forKey: nsfwDisplayModeSettingKey,
+            in: database
+        )
+        guard let value, let mode = NSFWDisplayMode(rawValue: value) else {
+            return defaultNSFWDisplayMode
+        }
+        return mode
+    }
+
+    nonisolated static func setNSFWDisplayMode(
+        _ mode: NSFWDisplayMode,
+        in database: any DatabaseWriter
+    ) async throws {
+        try await database.write { db in
+            try upsertSystemSetting(
+                key: nsfwDisplayModeSettingKey,
+                value: mode.rawValue,
+                valueType: "string",
+                in: db
+            )
+        }
+        await MainActor.run {
+            NotificationCenter.default.post(name: .nsfwDisplayModeDidChange, object: mode)
         }
     }
 }

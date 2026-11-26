@@ -78,7 +78,8 @@ struct SearchService: Sendable {
             id: subject.id,
             title: title,
             subtitle: subtitle,
-            posterURL: subject.posterURL
+            posterURL: subject.posterURL,
+            isNSFW: subject.nsfw
         )
     }
 
@@ -111,22 +112,38 @@ struct SearchService: Sendable {
             id: detail.id,
             title: resolvedTitle,
             subtitle: subtitle,
-            posterURL: posterURL
+            posterURL: posterURL,
+            isNSFW: detail.nsfw
         )
     }
 
     func searchSubjects(
         keyword: String,
         sort: BangumiSearchSort = .match,
+        dateFilter: SearchDateFilter? = nil,
+        tags: [String] = [],
+        nsfw: Bool? = false,
         limit: Int = 20,
         offset: Int = 0
     ) async throws -> SearchSubjectsPage {
         let normalized = Self.normalizeKeyword(keyword)
-        guard !normalized.isEmpty else {
+        let normalizedTags = Array(
+            Set(
+                tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+        ).sorted()
+        let apiTags: [String]? = normalizedTags.isEmpty ? nil : normalizedTags
+        let airDates: [String]? = dateFilter?.airDateFilters
+
+        guard !normalized.isEmpty || dateFilter != nil || apiTags != nil else {
             return SearchSubjectsPage(items: [], suggestions: [], total: 0, receivedCount: 0)
         }
 
-        if offset == 0, let bgmID = Self.exactBgmID(from: normalized) {
+        if offset == 0,
+           dateFilter == nil,
+           apiTags == nil,
+           let bgmID = Self.exactBgmID(from: normalized) {
             async let exactDetailTask: SubjectDetailDTO? = try? await bgmRepository.getSubject(subjectID: bgmID)
             async let searchResultTask: Result<BangumiSearchSubjectsResponseDTO, Error> = {
                 do {
@@ -135,7 +152,9 @@ struct SearchService: Sendable {
                             keyword: normalized,
                             sort: sort,
                             types: [2],
-                            nsfw: false,
+                            tags: nil,
+                            airDates: nil,
+                            nsfw: nsfw,
                             limit: limit,
                             offset: offset
                         )
@@ -147,7 +166,7 @@ struct SearchService: Sendable {
 
             let (exactDetail, searchResult) = await (exactDetailTask, searchResultTask)
 
-            if let exactDetail {
+            if let exactDetail, !(nsfw == false && exactDetail.nsfw) {
                 let pinnedItem = Self.makePosterItem(from: exactDetail)
                 let response = try? searchResult.get()
                 let searchSubjects = response?.data ?? []
@@ -181,14 +200,16 @@ struct SearchService: Sendable {
             keyword: normalized,
             sort: sort,
             types: [2],
-            nsfw: false,
+            tags: apiTags,
+            airDates: airDates,
+            nsfw: nsfw,
             limit: limit,
             offset: offset
         )
 
         return SearchSubjectsPage(
             items: response.data.map(Self.makePosterItem(from:)),
-            suggestions: offset == 0 ? Self.extractSuggestions(from: response.data) : [],
+            suggestions: (offset == 0 && !normalized.isEmpty) ? Self.extractSuggestions(from: response.data) : [],
             total: response.total,
             receivedCount: response.data.count
         )

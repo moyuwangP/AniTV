@@ -90,10 +90,17 @@ extension AniTVDatabase {
     static func logoutCurrentUser(in database: any DatabaseWriter) async throws {
         try await database.write { db in
             try db.execute(sql: "DELETE FROM user_profiles")
+            try upsertSystemSetting(
+                key: nsfwDisplayModeSettingKey,
+                value: defaultNSFWDisplayMode.rawValue,
+                valueType: "string",
+                in: db
+            )
         }
         _ = try await insertGuestUserProfile(in: database)
         await MainActor.run {
             NotificationCenter.default.post(name: .userProfileDidChange, object: nil)
+            NotificationCenter.default.post(name: .nsfwDisplayModeDidChange, object: defaultNSFWDisplayMode)
         }
     }
 

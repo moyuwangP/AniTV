@@ -14,19 +14,22 @@ struct HomePosterItem: Identifiable, Equatable, Sendable {
     let subtitle: String
     let posterURL: URL?
     let progressText: String?
+    let isNSFW: Bool
 
     init(
         id: Int,
         title: String,
         subtitle: String = "",
         posterURL: URL?,
-        progressText: String? = nil
+        progressText: String? = nil,
+        isNSFW: Bool = false
     ) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
         self.posterURL = posterURL
         self.progressText = progressText
+        self.isNSFW = isNSFW
     }
 }
 
@@ -122,7 +125,8 @@ struct HomeContentService: Sendable {
                 id: subject.id,
                 title: title,
                 subtitle: "评分 \(String(format: "%.1f", subject.rating.score))",
-                posterURL: URL(string: subject.images.large.isEmpty ? subject.images.common : subject.images.large)
+                posterURL: URL(string: subject.images.large.isEmpty ? subject.images.common : subject.images.large),
+                isNSFW: subject.nsfw
             )
         }
     }

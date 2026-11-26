@@ -10,20 +10,42 @@ import Kingfisher
 
 struct HomePosterCard: View {
     let item: HomePosterItem
+    var shouldBlurNSFW: Bool = false
     let action: () -> Void
 
     var body: some View {
+        let shouldMaskCover = shouldBlurNSFW && item.isNSFW
         Button(action: action) {
             VStack(alignment: .leading, spacing: 0) {
-                KFImage(item.posterURL)
-                    .resizable()
-                    .placeholder {
-                        HomePosterLoadingSurface()
+                ZStack {
+                    KFImage(item.posterURL)
+                        .resizable()
+                        .placeholder {
+                            HomePosterLoadingSurface()
+                        }
+                        .fade(duration: 0.2)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 258, height: 366)
+                        .blur(radius: shouldMaskCover ? 24 : 0)
+                        .clipped()
+
+                    if shouldMaskCover {
+                        HStack(spacing: 6) {
+                            Image(systemName: "eye.slash.fill")
+                            Text("NSFW")
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(Color.black.opacity(0.6))
+                        )
                     }
-                    .fade(duration: 0.2)
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 258, height: 366)
-                    .clipped()
+                }
+                .frame(width: 258, height: 366)
+                .clipped()
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.title)

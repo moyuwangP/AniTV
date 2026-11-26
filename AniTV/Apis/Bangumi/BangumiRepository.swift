@@ -368,17 +368,23 @@ struct BangumiRepository {
         keyword: String,
         sort: BangumiSearchSort = .match,
         types: [Int] = [2],
+        tags: [String]? = nil,
+        airDates: [String]? = nil,
         nsfw: Bool? = false,
         limit: Int = 20,
         offset: Int = 0
     ) async throws -> BangumiSearchSubjectsResponseDTO {
         let resolvedLimit = max(1, min(limit, 20))
         let resolvedOffset = max(0, offset)
+        let resolvedTags = (tags?.isEmpty == false) ? tags : nil
+        let resolvedAirDates = (airDates?.isEmpty == false) ? airDates : nil
         let payload = BangumiSearchSubjectsRequest(
             keyword: keyword,
             sort: sort,
             filter: BangumiSearchSubjectsFilter(
                 type: types.isEmpty ? nil : types,
+                tag: resolvedTags,
+                airDate: resolvedAirDates,
                 nsfw: nsfw
             )
         )

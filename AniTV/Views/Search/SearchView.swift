@@ -13,12 +13,18 @@ import UIKit
 private struct SearchCacheKey: Hashable {
     let keyword: String
     let sort: BangumiSearchSort
+    let dateFilter: SearchDateFilter?
+    let tags: [String]
+    let nsfw: Bool?
 }
 
 @MainActor
 final class SearchStore: ObservableObject {
     @Published var searchTerm: String = ""
     @Published var selectedSort: BangumiSearchSort = .match
+    @Published private(set) var selectedDateFilter: SearchDateFilter? = nil
+    @Published private(set) var selectedTags: Set<String> = []
+    @Published private(set) var nsfwMode: NSFWDisplayMode = .off
     @Published private(set) var history: [String] = []
     @Published private(set) var suggestions: [String] = []
     @Published private(set) var isShowingHistorySuggestions: Bool = true
@@ -31,6 +37,9 @@ final class SearchStore: ObservableObject {
     typealias SearchExecutor = @Sendable (
         _ keyword: String,
         _ sort: BangumiSearchSort,
+        _ dateFilter: SearchDateFilter?,
+        _ tags: [String],
+        _ nsfw: Bool?,
         _ limit: Int,
         _ offset: Int
     ) async throws -> SearchSubjectsPage
@@ -48,10 +57,13 @@ final class SearchStore: ObservableObject {
             self.searchExecutor = searchExecutor
         } else {
             let service = SearchService()
-            self.searchExecutor = { keyword, sort, limit, offset in
+            self.searchExecutor = { keyword, sort, dateFilter, tags, nsfw, limit, offset in
                 try await service.searchSubjects(
                     keyword: keyword,
                     sort: sort,
+                    dateFilter: dateFilter,
+                    tags: tags,
+                    nsfw: nsfw,
                     limit: limit,
                     offset: offset
                 )
@@ -75,8 +87,34 @@ final class SearchStore: ObservableObject {
         SearchService.normalizeKeyword(searchTerm)
     }
 
+    var sortedSelectedTags: [String] {
+        selectedTags.sorted()
+    }
+
+    var effectiveNSFWFilter: Bool? {
+        SearchTagGroup.effectiveNSFWFilter(mode: nsfwMode, tags: sortedSelectedTags)
+    }
+
+    var hasActiveFilters: Bool {
+        selectedDateFilter != nil || !selectedTags.isEmpty
+    }
+
+    var hasActiveSearchCriteria: Bool {
+        !trimmedQuery.isEmpty || hasActiveFilters
+    }
+
+    var availableTagGroups: [SearchTagGroup] {
+        SearchTagGroup.availableGroups(for: nsfwMode)
+    }
+
     var activeSuggestionStrings: [String] {
         trimmedQuery.isEmpty ? Array(history.prefix(10)) : suggestions
+    }
+
+    func selectedTagCount(in group: SearchTagGroup) -> Int {
+        group.tags.reduce(0) { count, tag in
+            count + (selectedTags.contains(tag) ? 1 : 0)
+        }
     }
 
     func loadHistoryIfNeeded(database: any DatabaseWriter) async {
@@ -88,6 +126,51 @@ final class SearchStore: ObservableObject {
             history = try await AniTVDatabase.fetchSearchHistory(in: database)
         } catch {
             print("[SearchStore] Failed to fetch search history: \(error)")
+        }
+    }
+
+    func loadNSFWMode(database: any DatabaseWriter) async {
+        do {
+            let profile = try await AniTVDatabase.currentUserProfile(in: database)
+            guard profile?.isAuthenticated == true else {
+                applyNSFWMode(.off)
+                return
+            }
+            let mode = try await AniTVDatabase.nsfwDisplayMode(in: database)
+            applyNSFWMode(mode)
+        } catch {
+            print("[SearchStore] Failed to fetch NSFW mode: \(error)")
+        }
+    }
+
+    func applyNSFWMode(_ mode: NSFWDisplayMode) {
+        let previousEffectiveNSFW = effectiveNSFWFilter
+        let previousTags = sortedSelectedTags
+        nsfwMode = mode
+
+        if mode != .on {
+            selectedTags.remove(SearchTagGroup.r18Tag)
+        }
+
+        let currentTags = sortedSelectedTags
+        let currentEffectiveNSFW = effectiveNSFWFilter
+        guard previousEffectiveNSFW != currentEffectiveNSFW || previousTags != currentTags else {
+            return
+        }
+
+        if hasActiveSearchCriteria {
+            runSearch(
+                keyword: trimmedQuery,
+                sort: selectedSort,
+                dateFilter: selectedDateFilter,
+                tags: currentTags,
+                nsfw: currentEffectiveNSFW,
+                debounceMilliseconds: 0,
+                bypassCache: false,
+                preserveSuggestions: true
+            )
+        } else {
+            resetToHistoryState()
         }
     }
 
@@ -104,9 +187,27 @@ final class SearchStore: ObservableObject {
 
         let normalized = SearchService.normalizeKeyword(newValue)
         guard !normalized.isEmpty else {
-            resetToHistoryState()
-            Task {
-                await loadHistory(database: database)
+            if hasActiveFilters {
+                suggestions = []
+                isShowingHistorySuggestions = true
+                Task {
+                    await loadHistory(database: database)
+                }
+                runSearch(
+                    keyword: "",
+                    sort: selectedSort,
+                    dateFilter: selectedDateFilter,
+                    tags: sortedSelectedTags,
+                    nsfw: effectiveNSFWFilter,
+                    debounceMilliseconds: 0,
+                    bypassCache: false,
+                    preserveSuggestions: true
+                )
+            } else {
+                resetToHistoryState()
+                Task {
+                    await loadHistory(database: database)
+                }
             }
             return
         }
@@ -114,6 +215,9 @@ final class SearchStore: ObservableObject {
         runSearch(
             keyword: normalized,
             sort: selectedSort,
+            dateFilter: selectedDateFilter,
+            tags: sortedSelectedTags,
+            nsfw: effectiveNSFWFilter,
             debounceMilliseconds: defaultDebounceMilliseconds,
             bypassCache: false,
             preserveSuggestions: false
@@ -138,11 +242,14 @@ final class SearchStore: ObservableObject {
             await recordHistory(normalized, database: database)
         }
 
-        let targetKey = SearchCacheKey(keyword: normalized, sort: selectedSort)
+        let targetKey = currentCacheKey(keyword: normalized, sort: selectedSort)
         if (activeCacheKey != targetKey || errorMessage != nil) && inFlightKey != targetKey {
             runSearch(
                 keyword: normalized,
                 sort: selectedSort,
+                dateFilter: selectedDateFilter,
+                tags: sortedSelectedTags,
+                nsfw: effectiveNSFWFilter,
                 debounceMilliseconds: 0,
                 bypassCache: false,
                 preserveSuggestions: true
@@ -154,33 +261,110 @@ final class SearchStore: ObservableObject {
         guard sort != selectedSort else { return }
         selectedSort = sort
 
-        let normalized = trimmedQuery
-        guard !normalized.isEmpty else { return }
+        guard hasActiveSearchCriteria else { return }
 
         runSearch(
-            keyword: normalized,
+            keyword: trimmedQuery,
             sort: sort,
+            dateFilter: selectedDateFilter,
+            tags: sortedSelectedTags,
+            nsfw: effectiveNSFWFilter,
             debounceMilliseconds: 0,
             bypassCache: false,
             preserveSuggestions: true
         )
     }
 
-    func submitCurrentQuery(database: any DatabaseWriter) {
-        let normalized = trimmedQuery
-        guard !normalized.isEmpty else { return }
+    func selectDateFilter(_ filter: SearchDateFilter?) {
+        guard filter != selectedDateFilter else { return }
+        selectedDateFilter = filter
 
-        Task {
-            await recordHistory(normalized, database: database)
+        if hasActiveSearchCriteria {
+            runSearch(
+                keyword: trimmedQuery,
+                sort: selectedSort,
+                dateFilter: filter,
+                tags: sortedSelectedTags,
+                nsfw: effectiveNSFWFilter,
+                debounceMilliseconds: 0,
+                bypassCache: false,
+                preserveSuggestions: true
+            )
+        } else {
+            resetToHistoryState()
+        }
+    }
+
+    func toggleTag(_ tag: String) {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if trimmed == SearchTagGroup.r18Tag && nsfwMode != .on {
+            return
         }
 
-        let targetKey = SearchCacheKey(keyword: normalized, sort: selectedSort)
+        if selectedTags.contains(trimmed) {
+            selectedTags.remove(trimmed)
+        } else {
+            selectedTags.insert(trimmed)
+        }
+
+        if hasActiveSearchCriteria {
+            runSearch(
+                keyword: trimmedQuery,
+                sort: selectedSort,
+                dateFilter: selectedDateFilter,
+                tags: sortedSelectedTags,
+                nsfw: effectiveNSFWFilter,
+                debounceMilliseconds: min(defaultDebounceMilliseconds, 250),
+                bypassCache: false,
+                preserveSuggestions: true
+            )
+        } else {
+            resetToHistoryState()
+        }
+    }
+
+    func clearTags() {
+        guard !selectedTags.isEmpty else { return }
+        selectedTags.removeAll()
+
+        if hasActiveSearchCriteria {
+            runSearch(
+                keyword: trimmedQuery,
+                sort: selectedSort,
+                dateFilter: selectedDateFilter,
+                tags: [],
+                nsfw: effectiveNSFWFilter,
+                debounceMilliseconds: 0,
+                bypassCache: false,
+                preserveSuggestions: true
+            )
+        } else {
+            resetToHistoryState()
+        }
+    }
+
+    func submitCurrentQuery(database: any DatabaseWriter) {
+        let normalized = trimmedQuery
+        if !normalized.isEmpty {
+            Task {
+                await recordHistory(normalized, database: database)
+            }
+        }
+
+        guard hasActiveSearchCriteria else { return }
+
+        let targetKey = currentCacheKey(keyword: normalized, sort: selectedSort)
         if activeCacheKey != targetKey || errorMessage != nil || isLoading {
             runSearch(
                 keyword: normalized,
                 sort: selectedSort,
+                dateFilter: selectedDateFilter,
+                tags: sortedSelectedTags,
+                nsfw: effectiveNSFWFilter,
                 debounceMilliseconds: 0,
-                bypassCache: false
+                bypassCache: false,
+                preserveSuggestions: normalized.isEmpty
             )
         }
     }
@@ -195,14 +379,17 @@ final class SearchStore: ObservableObject {
     }
 
     func retryCurrentSearch() {
-        let normalized = trimmedQuery
-        guard !normalized.isEmpty else { return }
+        guard hasActiveSearchCriteria else { return }
 
         runSearch(
-            keyword: normalized,
+            keyword: trimmedQuery,
             sort: selectedSort,
+            dateFilter: selectedDateFilter,
+            tags: sortedSelectedTags,
+            nsfw: effectiveNSFWFilter,
             debounceMilliseconds: 0,
-            bypassCache: true
+            bypassCache: true,
+            preserveSuggestions: trimmedQuery.isEmpty
         )
     }
 
@@ -221,11 +408,14 @@ final class SearchStore: ObservableObject {
     }
 
     private func loadNextPage() {
-        let normalized = trimmedQuery
-        guard !normalized.isEmpty else { return }
+        guard hasActiveSearchCriteria else { return }
 
+        let normalized = trimmedQuery
         let generation = searchGeneration
         let sort = selectedSort
+        let dateFilter = selectedDateFilter
+        let tags = sortedSelectedTags
+        let nsfw = effectiveNSFWFilter
         let offset = nextAPIOffset
 
         isLoadingMore = true
@@ -241,6 +431,9 @@ final class SearchStore: ObservableObject {
                 let page = try await searchExecutor(
                     normalized,
                     sort,
+                    dateFilter,
+                    tags,
+                    nsfw,
                     pageSize,
                     offset
                 )
@@ -258,6 +451,16 @@ final class SearchStore: ObservableObject {
                 canLoadMore = false
             }
         }
+    }
+
+    private func currentCacheKey(keyword: String, sort: BangumiSearchSort) -> SearchCacheKey {
+        SearchCacheKey(
+            keyword: keyword,
+            sort: sort,
+            dateFilter: selectedDateFilter,
+            tags: sortedSelectedTags,
+            nsfw: effectiveNSFWFilter
+        )
     }
 
     private func resetToHistoryState() {
@@ -281,6 +484,9 @@ final class SearchStore: ObservableObject {
     private func runSearch(
         keyword: String,
         sort: BangumiSearchSort,
+        dateFilter: SearchDateFilter?,
+        tags: [String],
+        nsfw: Bool?,
         debounceMilliseconds: Int,
         bypassCache: Bool,
         preserveSuggestions: Bool = false
@@ -289,7 +495,13 @@ final class SearchStore: ObservableObject {
         loadMoreTask?.cancel()
         searchGeneration += 1
         let generation = searchGeneration
-        let cacheKey = SearchCacheKey(keyword: keyword, sort: sort)
+        let cacheKey = SearchCacheKey(
+            keyword: keyword,
+            sort: sort,
+            dateFilter: dateFilter,
+            tags: tags,
+            nsfw: nsfw
+        )
 
         if !bypassCache, let cached = firstPageCache[cacheKey] {
             inFlightKey = nil
@@ -328,6 +540,9 @@ final class SearchStore: ObservableObject {
                 let page = try await searchExecutor(
                     keyword,
                     sort,
+                    dateFilter,
+                    tags,
+                    nsfw,
                     pageSize,
                     0
                 )
@@ -361,7 +576,7 @@ final class SearchStore: ObservableObject {
     ) {
         activeCacheKey = cacheKey
         results = page.items
-        if !preserveSuggestions {
+        if !preserveSuggestions && !cacheKey.keyword.isEmpty {
             suggestions = page.suggestions
             isShowingHistorySuggestions = false
         }
@@ -484,6 +699,26 @@ struct SearchView: View {
         }
         .task {
             await store.loadHistoryIfNeeded(database: database)
+            await store.loadNSFWMode(database: database)
+        }
+        .onAppear {
+            Task {
+                await store.loadNSFWMode(database: database)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .nsfwDisplayModeDidChange)) { notification in
+            if let mode = notification.object as? NSFWDisplayMode {
+                store.applyNSFWMode(mode)
+            } else {
+                Task {
+                    await store.loadNSFWMode(database: database)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .userProfileDidChange)) { _ in
+            Task {
+                await store.loadNSFWMode(database: database)
+            }
         }
     }
 
@@ -642,6 +877,25 @@ private struct GridTopClipModifier: ViewModifier {
     }
 }
 
+private enum SearchControlPill: Hashable {
+    case sort
+    case date
+    case tag
+}
+
+private struct OptionalMonospacedDigitModifier: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.monospacedDigit()
+        } else {
+            content
+        }
+    }
+}
+
 private struct SearchResultsScrollContent: View {
     @ObservedObject var store: SearchStore
     let database: any DatabaseWriter
@@ -651,7 +905,9 @@ private struct SearchResultsScrollContent: View {
 
     @FocusState private var focusedItemID: Int?
     @FocusState private var focusedSuggestion: String?
+    @FocusState private var focusedControlPill: SearchControlPill?
 
+    private let availableYears = SearchDateFilter.availableYears()
     private let posterWidth: CGFloat = 258
     private let minimumColumnSpacing: CGFloat = 36
     private let rowSpacing: CGFloat = 36
@@ -662,7 +918,7 @@ private struct SearchResultsScrollContent: View {
                 suggestionsBar
                 controlBar
 
-                if store.trimmedQuery.isEmpty {
+                if !store.hasActiveSearchCriteria {
                     emptyQuerySection
                 } else {
                     searchResultsSection(availableWidth: availableWidth)
@@ -724,8 +980,10 @@ private struct SearchResultsScrollContent: View {
     // MARK: - Top Pill Control Row
 
     private var controlBar: some View {
-        HStack {
+        HStack(spacing: 16) {
             sortPillMenu
+            dateFilterPillMenu
+            tagFilterPillMenu
             Spacer(minLength: 0)
         }
         .padding(.vertical, 8)
@@ -743,18 +1001,161 @@ private struct SearchResultsScrollContent: View {
                 }
             }
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.up.arrow.down")
-                Text("排序：\(store.selectedSort.displayTitle)")
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.semibold))
-            }
-            .font(.callout.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            fixedWidthPillLabel(
+                systemImage: "arrow.up.arrow.down",
+                text: "排序：\(store.selectedSort.displayTitle)",
+                referenceTexts: BangumiSearchSort.allCases.map { "排序：\($0.displayTitle)" },
+                textAlignment: .leading
+            )
         }
         .buttonStyle(.bordered)
         .buttonBorderShape(.capsule)
+        .focused($focusedControlPill, equals: .sort)
+        .accessibilityIdentifier("search_sort_pill")
+    }
+
+    private var dateFilterPillMenu: some View {
+        let isActive = store.selectedDateFilter != nil
+        let isFocused = focusedControlPill == .date
+
+        return Menu {
+            Button {
+                store.selectDateFilter(nil)
+            } label: {
+                menuCheckmarkLabel("不限", isSelected: store.selectedDateFilter == nil)
+            }
+
+            Divider()
+
+            ForEach(availableYears, id: \.self) { year in
+                Menu {
+                    let wholeYearFilter = SearchDateFilter(year: year, quarter: nil)
+                    Button {
+                        store.selectDateFilter(wholeYearFilter)
+                    } label: {
+                        menuCheckmarkLabel("全部", isSelected: store.selectedDateFilter == wholeYearFilter)
+                    }
+
+                    Divider()
+
+                    ForEach(SearchAirQuarter.allCases) { quarter in
+                        let quarterFilter = SearchDateFilter(year: year, quarter: quarter)
+                        Button {
+                            store.selectDateFilter(quarterFilter)
+                        } label: {
+                            menuCheckmarkLabel(
+                                quarter.menuTitle,
+                                isSelected: store.selectedDateFilter == quarterFilter
+                            )
+                        }
+                    }
+                } label: {
+                    menuCheckmarkLabel(
+                        String(year),
+                        isSelected: store.selectedDateFilter?.year == year
+                    )
+                }
+            }
+        } label: {
+            fixedWidthPillLabel(
+                systemImage: "calendar",
+                text: store.selectedDateFilter?.displayTitle ?? "日期",
+                referenceTexts: ["日期", "8888 Q4"],
+                textAlignment: .center,
+                monospacedDigits: true
+            )
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(isActive && !isFocused ? .accentColor : nil)
+        .focused($focusedControlPill, equals: .date)
+        .accessibilityIdentifier("search_date_pill")
+    }
+
+    private var tagFilterPillMenu: some View {
+        let isActive = !store.selectedTags.isEmpty
+        let isFocused = focusedControlPill == .tag
+
+        return Menu {
+            Button {
+                store.clearTags()
+            } label: {
+                menuCheckmarkLabel("不限", isSelected: store.selectedTags.isEmpty)
+            }
+
+            Divider()
+
+            ForEach(store.availableTagGroups) { group in
+                let selectedCount = store.selectedTagCount(in: group)
+                let groupTitle = selectedCount > 0
+                    ? "\(group.displayTitle) (\(selectedCount))"
+                    : group.displayTitle
+
+                Menu {
+                    ForEach(group.tags, id: \.self) { tag in
+                        Button {
+                            store.toggleTag(tag)
+                        } label: {
+                            menuCheckmarkLabel(tag, isSelected: store.selectedTags.contains(tag))
+                        }
+                        .menuActionDismissBehavior(.disabled)
+                    }
+                } label: {
+                    menuCheckmarkLabel(groupTitle, isSelected: selectedCount > 0)
+                }
+            }
+        } label: {
+            fixedWidthPillLabel(
+                systemImage: "tag",
+                text: store.selectedTags.isEmpty ? "标签" : "\(store.selectedTags.count)",
+                referenceTexts: ["标签", "99"],
+                textAlignment: .center,
+                monospacedDigits: true
+            )
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(isActive && !isFocused ? .accentColor : nil)
+        .focused($focusedControlPill, equals: .tag)
+        .accessibilityIdentifier("search_tag_pill")
+    }
+
+    private func fixedWidthPillLabel(
+        systemImage: String,
+        text: String,
+        referenceTexts: [String],
+        textAlignment: Alignment,
+        monospacedDigits: Bool = false
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+
+            ZStack(alignment: textAlignment) {
+                ForEach(referenceTexts, id: \.self) { reference in
+                    Text(reference)
+                        .lineLimit(1)
+                        .hidden()
+                }
+                Text(text)
+                    .lineLimit(1)
+            }
+            .modifier(OptionalMonospacedDigitModifier(enabled: monospacedDigits))
+
+            Image(systemName: "chevron.down")
+                .font(.caption.weight(.semibold))
+        }
+        .font(.callout.weight(.semibold))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func menuCheckmarkLabel(_ title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
     }
 
     // MARK: - Empty Query State
@@ -774,7 +1175,7 @@ private struct SearchResultsScrollContent: View {
     private func searchResultsSection(availableWidth: CGFloat) -> some View {
         if store.isLoading && store.results.isEmpty {
             VStack(alignment: .leading, spacing: 18) {
-                Text("正在搜索“\(store.trimmedQuery)”")
+                Text(store.trimmedQuery.isEmpty ? "正在筛选番剧" : "正在搜索“\(store.trimmedQuery)”")
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
 
@@ -800,9 +1201,18 @@ private struct SearchResultsScrollContent: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 100)
         } else if store.results.isEmpty {
-            ContentUnavailableView.search(text: store.trimmedQuery)
+            if store.trimmedQuery.isEmpty {
+                ContentUnavailableView(
+                    "没有符合条件的番剧",
+                    systemImage: "line.3.horizontal.decrease.circle"
+                )
                 .frame(maxWidth: .infinity)
                 .padding(.top, 100)
+            } else {
+                ContentUnavailableView.search(text: store.trimmedQuery)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 100)
+            }
         } else {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -883,7 +1293,10 @@ private struct SearchResultsScrollContent: View {
             HomePosterSkeletonCard()
         } else if store.results.indices.contains(index) {
             let item = store.results[index]
-            HomePosterCard(item: item) {
+            HomePosterCard(
+                item: item,
+                shouldBlurNSFW: store.nsfwMode == .blur
+            ) {
                 store.recordCurrentQueryIfNeeded(database: database)
                 openAnimeDetail(item.id)
             }
