@@ -40,6 +40,8 @@ enum AniTVDatabase {
         registerCachedUserCollectionsMigrations(in: &migrator)
         registerTMDBEpisodeStillCacheMigrations(in: &migrator)
         registerSearchHistoryMigrations(in: &migrator)
+        registerAniSkipMigrations(in: &migrator)
+        registerLocalMediaSourceMigrations(in: &migrator)
     }
 
     private static func databaseURL() throws -> URL {

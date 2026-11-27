@@ -99,7 +99,6 @@ extension AniTVDatabase {
         }
         _ = try await insertGuestUserProfile(in: database)
         await MainActor.run {
-            NotificationCenter.default.post(name: .userProfileDidChange, object: nil)
             NotificationCenter.default.post(name: .nsfwDisplayModeDidChange, object: defaultNSFWDisplayMode)
         }
     }

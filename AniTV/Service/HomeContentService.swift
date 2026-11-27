@@ -15,6 +15,8 @@ struct HomePosterItem: Identifiable, Equatable, Sendable {
     let posterURL: URL?
     let progressText: String?
     let isNSFW: Bool
+    let epStatus: Int
+    let totalEpisodes: Int
 
     init(
         id: Int,
@@ -22,7 +24,9 @@ struct HomePosterItem: Identifiable, Equatable, Sendable {
         subtitle: String = "",
         posterURL: URL?,
         progressText: String? = nil,
-        isNSFW: Bool = false
+        isNSFW: Bool = false,
+        epStatus: Int = 0,
+        totalEpisodes: Int = 0
     ) {
         self.id = id
         self.title = title
@@ -30,6 +34,18 @@ struct HomePosterItem: Identifiable, Equatable, Sendable {
         self.posterURL = posterURL
         self.progressText = progressText
         self.isNSFW = isNSFW
+        self.epStatus = epStatus
+        self.totalEpisodes = totalEpisodes
+    }
+
+    func toTopShelfEntry() -> TopShelfEntry {
+        TopShelfEntry(
+            subjectID: id,
+            title: title,
+            posterURL: posterURL?.absoluteString,
+            epStatus: epStatus,
+            totalEpisodes: totalEpisodes
+        )
     }
 }
 
@@ -140,7 +156,9 @@ struct HomeContentService: Sendable {
             title: title,
             subtitle: subject.shortSummary,
             posterURL: URL(string: poster),
-            progressText: collection.epStatus > 0 ? "看到第 \(collection.epStatus) 集" : nil
+            progressText: collection.epStatus > 0 ? "看到第 \(collection.epStatus) 集" : nil,
+            epStatus: collection.epStatus,
+            totalEpisodes: subject.eps
         )
     }
 }
