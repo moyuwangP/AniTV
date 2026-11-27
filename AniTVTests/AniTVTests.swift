@@ -419,6 +419,269 @@ final class AniTVTests: XCTestCase {
         XCTAssertEqual(offDecision, .none)
     }
 
+    func testSkipDecisionEnginePreSkipCancelPromptAndCancellation() throws {
+        let exactOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .aniSkip)
+        let exactED = SkipSegment(kind: .ed, startTime: 1320, endTime: 1410, source: .aniSkip)
+        let exactPlan = EpisodeSkipPlan(op: exactOP, ed: exactED)
+
+        // Before 10s pre-skip window -> .none
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 49.5,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .none
+        )
+
+        // 10s before OP startTime -> "取消跳过" prompt
+        let preOPDecision = SkipDecisionEngine.evaluate(
+            currentTime: 50.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: []
+        )
+        if case .showPrompt(let action) = preOPDecision {
+            XCTAssertTrue(action.isCancelSkip)
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertEqual(action.title, "取消跳过")
+        } else {
+            XCTFail("Expected pre-OP cancel prompt, got \(preOPDecision)")
+        }
+
+        // 10s before ED startTime -> "取消跳过" prompt
+        let preEDDecision = SkipDecisionEngine.evaluate(
+            currentTime: 1312.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: []
+        )
+        if case .showPrompt(let action) = preEDDecision {
+            XCTAssertTrue(action.isCancelSkip)
+            XCTAssertEqual(action.kind, .ed)
+            XCTAssertEqual(action.title, "取消跳过")
+        } else {
+            XCTFail("Expected pre-ED cancel prompt, got \(preEDDecision)")
+        }
+
+        // Cancelled OP suppresses both pre-skip cancel prompt and auto-skip, without suppressing ED
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 55.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                cancelledKinds: [.op]
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 70.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                cancelledKinds: [.op]
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 1330.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                cancelledKinds: [.op]
+            ),
+            .autoSkip(exactED)
+        )
+    }
+
+    func testSkipDecisionEngineLateAniSkipArrivalThresholds() throws {
+        let exactOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .aniSkip)
+        let exactPlan = EpisodeSkipPlan(op: exactOP, ed: nil)
+
+        // 1. Auto mode, late arrival inside OP with >20s remaining (arrival=120, remaining=30s):
+        //    Shows "取消跳过" during [120, 130)
+        let lateAutoCancel = SkipDecisionEngine.evaluate(
+            currentTime: 120.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            aniSkipResolvedPlaybackTime: 120.0
+        )
+        if case .showPrompt(let action) = lateAutoCancel {
+            XCTAssertTrue(action.isCancelSkip)
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertEqual(action.title, "取消跳过")
+        } else {
+            XCTFail("Expected cancel prompt on late auto arrival >20s remaining, got \(lateAutoCancel)")
+        }
+
+        let lateAutoCountdownMid = SkipDecisionEngine.evaluate(
+            currentTime: 129.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            aniSkipResolvedPlaybackTime: 120.0
+        )
+        if case .showPrompt(let action) = lateAutoCountdownMid {
+            XCTAssertTrue(action.isCancelSkip)
+        } else {
+            XCTFail("Expected cancel prompt before 10s countdown expires, got \(lateAutoCountdownMid)")
+        }
+
+        //    Once 10s elapse (t >= 130), auto-skips OP
+        let lateAutoTriggered = SkipDecisionEngine.evaluate(
+            currentTime: 130.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            aniSkipResolvedPlaybackTime: 120.0
+        )
+        XCTAssertEqual(lateAutoTriggered, .autoSkip(exactOP))
+
+        // 2. Auto mode, late arrival inside OP with <=20s remaining (arrival=130, remaining=20s):
+        //    Does nothing (neither cancel prompt nor auto-skip)
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 130.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                aniSkipResolvedPlaybackTime: 130.0
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 142.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                aniSkipResolvedPlaybackTime: 130.0
+            ),
+            .none
+        )
+
+        // 3. Prompt mode, late arrival inside OP with >10s remaining (arrival=139, remaining=11s):
+        //    Shows "跳过片头"
+        let latePromptShown = SkipDecisionEngine.evaluate(
+            currentTime: 139.0,
+            duration: 1420,
+            plan: exactPlan,
+            mode: .prompt,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            aniSkipResolvedPlaybackTime: 139.0
+        )
+        if case .showPrompt(let action) = latePromptShown {
+            XCTAssertFalse(action.isCancelSkip)
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertEqual(action.title, "跳过片头")
+        } else {
+            XCTFail("Expected OP prompt on late prompt arrival >10s remaining, got \(latePromptShown)")
+        }
+
+        // 4. Prompt mode, late arrival inside OP with <=10s remaining (arrival=140, remaining=10s):
+        //    Does not show
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 140.0,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .prompt,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                aniSkipResolvedPlaybackTime: 140.0
+            ),
+            .none
+        )
+    }
+
+    func testSkipDecisionEngineWaitsForAniSkipOrTimeoutBeforeFallback() throws {
+        // Before AniSkip finishes or 10s startup cap elapses -> do not show fallback
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 20,
+                duration: 1420,
+                plan: .empty,
+                mode: .prompt,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                hasAniSkipResolvedOrTimedOut: false
+            ),
+            .none
+        )
+
+        // Once AniSkip resolves empty or 10s wait times out -> fallback prompt is allowed
+        let fallbackAfterWait = SkipDecisionEngine.evaluate(
+            currentTime: 20,
+            duration: 1420,
+            plan: .empty,
+            mode: .auto,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            hasAniSkipResolvedOrTimedOut: true
+        )
+        if case .showPrompt(let action) = fallbackAfterWait {
+            XCTAssertEqual(action.source, .fallback)
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertFalse(action.isCancelSkip)
+        } else {
+            XCTFail("Expected fallback prompt after AniSkip/timeout, got \(fallbackAfterWait)")
+        }
+
+        let primaryURL = AniSkipService.buildAniSkipURL(malID: 52991, episodeNumber: 1, episodeLength: 1420)
+        XCTAssertEqual(
+            primaryURL?.absoluteString,
+            "https://api.aniskip.com/v2/skip-times/52991/1?types=op&types=ed&types=mixed-op&types=mixed-ed&episodeLength=1420"
+        )
+        let fallbackURL = AniSkipService.buildAniSkipURL(malID: 52991, episodeNumber: 1, episodeLength: 0)
+        XCTAssertEqual(
+            fallbackURL?.absoluteString,
+            "https://api.aniskip.com/v2/skip-times/52991/1?types=op&types=ed&types=mixed-op&types=mixed-ed&episodeLength=0"
+        )
+    }
+
     func testLocalMediaSourceCRUDAndEpisodeMatching() async throws {
         let database = try AniTVDatabase.makeDefaultDatabase()
         let created = try await AniTVDatabase.insertLocalMediaSource(

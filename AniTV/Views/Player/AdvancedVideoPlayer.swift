@@ -128,13 +128,12 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
     var onSourceSelected: ((Int, Int, VideoResource) -> Void)?
     
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
-        var pipController: AVPictureInPictureController?
         let sourcePanelModel = SourceSwitchPanelModel()
         var detailsHostingController: UIHostingController<AniTVCustomDropdownView>?
         weak var currentDanmuManager: DanmuViewManager?
         var isDanmakuEnabled: Bool = AniTVDatabase.resolvedInitialDanmakuEnabled()
         var selectedDisplayArea: CGFloat = AniTVDatabase.resolvedInitialDanmakuDisplayArea()
-        var lastAppliedContextualActionKey: String?
+        var lastAppliedContextualAction: PlayerSkipContextualAction?
         var onPerformSkipAction: ((PlayerSkipContextualAction) -> Void)?
         weak var controller: AVPlayerViewController?
 
@@ -183,16 +182,6 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             danmuManager.setup(with: player, in: overlayView)
         } else {
             print("[AdvancedVideoPlayer] Warning: contentOverlayView is nil")
-        }
-    }
-
-    private func setupPipControllerIfNeeded(controller: AVPlayerViewController, context: Context) {
-        if context.coordinator.pipController == nil {
-            if let internalPip = controller.value(forKey: "pictureInPictureController") as? AVPictureInPictureController {
-                context.coordinator.pipController = internalPip
-            } else if let playerLayer = findPlayerLayer(in: controller.view.layer), AVPictureInPictureController.isPictureInPictureSupported() {
-                context.coordinator.pipController = AVPictureInPictureController(playerLayer: playerLayer)
-            }
         }
     }
     
@@ -244,7 +233,6 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         }
         
         controller.loadViewIfNeeded()
-        setupPipControllerIfNeeded(controller: controller, context: context)
         setupDanmuManagerIfNeeded(controller: controller, context: context)
         
         controller.infoViewActions = [startOverAction, favoriteAction]
@@ -271,7 +259,6 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             }
             setupDanmuManagerIfNeeded(controller: controller, context: context)
         }
-        setupPipControllerIfNeeded(controller: uiViewController, context: context)
         context.coordinator.detailsHostingController?.rootView = AniTVCustomDropdownView(
             title: title,
             episodes: episodes,
@@ -287,16 +274,14 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         [
             getSourcePanelAction(),
             getSkipMenu(),
-            getPipAction(uiViewController: uiViewController, context: context),
             getDanmakuMenu(uiViewController: uiViewController, context: context)
         ]
     }
 
     private func applyContextualSkipAction(to controller: AVPlayerViewController, context: Context) {
         let effectiveAction = isSourcePanelPresented ? nil : activeSkipAction
-        let desiredKey = effectiveAction?.id
-        guard context.coordinator.lastAppliedContextualActionKey != desiredKey else { return }
-        context.coordinator.lastAppliedContextualActionKey = desiredKey
+        guard context.coordinator.lastAppliedContextualAction != effectiveAction else { return }
+        context.coordinator.lastAppliedContextualAction = effectiveAction
 
         if let action = effectiveAction {
             let uiAction = UIAction(
@@ -435,53 +420,5 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         ) { _ in
             isSourcePanelPresented.toggle()
         }
-    }
-    
-    private func getPipAction(uiViewController: AVPlayerViewController, context: Context) -> UIAction {
-        return UIAction(
-            title: "画中画",
-            image: UIImage(systemName: "pip")
-        ) { [weak uiViewController] _ in
-            guard let controller = uiViewController else { return }
-            
-            setupPipControllerIfNeeded(controller: controller, context: context)
-            
-            let startSel = Selector(("startPictureInPicture"))
-            let stopSel = Selector(("stopPictureInPicture"))
-            let isPiPActive = (controller.value(forKey: "isPictureInPictureActive") as? Bool) ?? (context.coordinator.pipController?.isPictureInPictureActive ?? false)
-
-            if isPiPActive {
-                if controller.responds(to: stopSel) {
-                    _ = controller.perform(stopSel)
-                } else if let pipController = context.coordinator.pipController {
-                    pipController.stopPictureInPicture()
-                }
-            } else {
-                if controller.responds(to: startSel) {
-                    _ = controller.perform(startSel)
-                } else if let pipController = context.coordinator.pipController {
-                    if pipController.isPictureInPicturePossible {
-                        pipController.startPictureInPicture()
-                    } else {
-                        print("[PiP] AVPictureInPictureController 暂不可用")
-                    }
-                } else {
-                    print("[PiP] 画中画功能在此设备上不可用")
-                }
-            }
-        }
-    }
-    
-    private func findPlayerLayer(in layer: CALayer) -> AVPlayerLayer? {
-        if let playerLayer = layer as? AVPlayerLayer {
-            return playerLayer
-        }
-        guard let sublayers = layer.sublayers else { return nil }
-        for sublayer in sublayers {
-            if let match = findPlayerLayer(in: sublayer) {
-                return match
-            }
-        }
-        return nil
     }
 }

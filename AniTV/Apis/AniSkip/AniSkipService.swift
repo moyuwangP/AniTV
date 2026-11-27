@@ -68,6 +68,27 @@ struct PlayerSkipContextualAction: Equatable, Sendable {
     let systemImage: String
     let targetSeconds: Double?
     let switchesToNextEpisode: Bool
+    let isCancelSkip: Bool
+
+    init(
+        id: String,
+        kind: SkipSegmentKind,
+        source: SkipSegmentSource,
+        title: String,
+        systemImage: String,
+        targetSeconds: Double?,
+        switchesToNextEpisode: Bool,
+        isCancelSkip: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.source = source
+        self.title = title
+        self.systemImage = systemImage
+        self.targetSeconds = targetSeconds
+        self.switchesToNextEpisode = switchesToNextEpisode
+        self.isCancelSkip = isCancelSkip
+    }
 }
 
 enum SkipPlaybackDecision: Equatable, Sendable {
@@ -81,6 +102,10 @@ enum SkipDecisionEngine {
     static let fallbackOPWindowEndSeconds: Double = 150
     static let fallbackEDLeadSeconds: Double = 105
     static let fallbackEDTailGuardSeconds: Double = 12
+    static let preSkipCancelLeadSeconds: Double = 10
+    static let lateArrivalAutoMinRemainingSeconds: Double = 20
+    static let lateArrivalAutoCancelDurationSeconds: Double = 10
+    static let lateArrivalPromptMinRemainingSeconds: Double = 10
 
     nonisolated static func evaluate(
         currentTime: Double,
@@ -89,7 +114,10 @@ enum SkipDecisionEngine {
         mode: SkipOPEDMode,
         fallbackOPSkipSeconds: Int,
         hasNextEpisode: Bool,
-        skippedKinds: Set<SkipSegmentKind>
+        skippedKinds: Set<SkipSegmentKind>,
+        cancelledKinds: Set<SkipSegmentKind> = [],
+        aniSkipResolvedPlaybackTime: Double? = nil,
+        hasAniSkipResolvedOrTimedOut: Bool = true
     ) -> SkipPlaybackDecision {
         guard mode != .off,
               currentTime.isFinite,
@@ -98,43 +126,38 @@ enum SkipDecisionEngine {
         }
 
         // 1. Exact OP (Custom or AniSkip)
-        if let op = plan.op, op.isValid, !skippedKinds.contains(.op) {
-            if currentTime >= op.startTime && currentTime < op.endTime - 1.5 {
-                if mode == .auto {
-                    return .autoSkip(op)
-                }
-                let action = PlayerSkipContextualAction(
-                    id: "exact_op_\(Int(op.startTime))_\(Int(op.endTime))",
-                    kind: .op,
-                    source: op.source,
-                    title: "跳过片头",
-                    systemImage: "forward.end.fill",
-                    targetSeconds: op.endTime,
-                    switchesToNextEpisode: false
-                )
-                return .showPrompt(action)
-            }
+        if let op = plan.op,
+           let decision = evaluateExactSegment(
+               op,
+               currentTime: currentTime,
+               duration: duration,
+               mode: mode,
+               hasNextEpisode: hasNextEpisode,
+               skippedKinds: skippedKinds,
+               cancelledKinds: cancelledKinds,
+               aniSkipResolvedPlaybackTime: aniSkipResolvedPlaybackTime
+           ) {
+            return decision
         }
 
         // 2. Exact ED (Custom or AniSkip)
-        if let ed = plan.ed, ed.isValid, !skippedKinds.contains(.ed) {
-            if currentTime >= ed.startTime && currentTime < ed.endTime - 1.5 {
-                if mode == .auto {
-                    return .autoSkip(ed)
-                }
-                let reachesEnd = duration > 0 && ed.endTime >= duration - 10
-                let shouldSwitchNext = reachesEnd && hasNextEpisode
-                let action = PlayerSkipContextualAction(
-                    id: "exact_ed_\(Int(ed.startTime))_\(Int(ed.endTime))",
-                    kind: .ed,
-                    source: ed.source,
-                    title: shouldSwitchNext ? "跳过片尾 · 下一集" : "跳过片尾",
-                    systemImage: shouldSwitchNext ? "forward.frame.fill" : "forward.end.fill",
-                    targetSeconds: shouldSwitchNext ? nil : ed.endTime,
-                    switchesToNextEpisode: shouldSwitchNext
-                )
-                return .showPrompt(action)
-            }
+        if let ed = plan.ed,
+           let decision = evaluateExactSegment(
+               ed,
+               currentTime: currentTime,
+               duration: duration,
+               mode: mode,
+               hasNextEpisode: hasNextEpisode,
+               skippedKinds: skippedKinds,
+               cancelledKinds: cancelledKinds,
+               aniSkipResolvedPlaybackTime: aniSkipResolvedPlaybackTime
+           ) {
+            return decision
+        }
+
+        // Do not display fallback skip before AniSkip finishes or the 10s startup wait cap elapses.
+        guard hasAniSkipResolvedOrTimedOut else {
+            return .none
         }
 
         // 3. Fallback OP (NEVER auto-skip to avoid skipping actual episode content)
@@ -180,6 +203,124 @@ enum SkipDecisionEngine {
         }
 
         return .none
+    }
+
+    private nonisolated static func evaluateExactSegment(
+        _ segment: SkipSegment,
+        currentTime: Double,
+        duration: Double,
+        mode: SkipOPEDMode,
+        hasNextEpisode: Bool,
+        skippedKinds: Set<SkipSegmentKind>,
+        cancelledKinds: Set<SkipSegmentKind>,
+        aniSkipResolvedPlaybackTime: Double?
+    ) -> SkipPlaybackDecision? {
+        guard segment.isValid, !skippedKinds.contains(segment.kind) else {
+            return nil
+        }
+
+        let isLateArrival: Bool = {
+            guard let arrivalTime = aniSkipResolvedPlaybackTime else { return false }
+            return arrivalTime >= segment.startTime && arrivalTime < segment.endTime
+        }()
+
+        switch mode {
+        case .off:
+            return nil
+
+        case .auto:
+            guard !cancelledKinds.contains(segment.kind) else {
+                return nil
+            }
+
+            if isLateArrival, let arrivalTime = aniSkipResolvedPlaybackTime {
+                let remainingAtArrival = segment.endTime - arrivalTime
+                guard remainingAtArrival > lateArrivalAutoMinRemainingSeconds else {
+                    return nil
+                }
+
+                let cancelDeadline = arrivalTime + lateArrivalAutoCancelDurationSeconds
+                if currentTime >= arrivalTime && currentTime < cancelDeadline && currentTime < segment.endTime - 1.5 {
+                    return .showPrompt(makeCancelAction(for: segment))
+                }
+                if currentTime >= cancelDeadline && currentTime < segment.endTime - 1.5 {
+                    return .autoSkip(segment)
+                }
+                return nil
+            }
+
+            let preSkipStart = segment.startTime - preSkipCancelLeadSeconds
+            if currentTime >= preSkipStart && currentTime < segment.startTime {
+                return .showPrompt(makeCancelAction(for: segment))
+            }
+            if currentTime >= segment.startTime && currentTime < segment.endTime - 1.5 {
+                return .autoSkip(segment)
+            }
+            return nil
+
+        case .prompt:
+            if isLateArrival, let arrivalTime = aniSkipResolvedPlaybackTime {
+                let remainingAtArrival = segment.endTime - arrivalTime
+                guard remainingAtArrival > lateArrivalPromptMinRemainingSeconds else {
+                    return nil
+                }
+            }
+
+            guard currentTime >= segment.startTime && currentTime < segment.endTime - 1.5 else {
+                return nil
+            }
+            return .showPrompt(
+                makePromptAction(
+                    for: segment,
+                    duration: duration,
+                    hasNextEpisode: hasNextEpisode
+                )
+            )
+        }
+    }
+
+    private nonisolated static func makeCancelAction(for segment: SkipSegment) -> PlayerSkipContextualAction {
+        PlayerSkipContextualAction(
+            id: "cancel_\(segment.kind.rawValue)_\(Int(segment.startTime))_\(Int(segment.endTime))",
+            kind: segment.kind,
+            source: segment.source,
+            title: "取消跳过",
+            systemImage: "xmark.circle.fill",
+            targetSeconds: nil,
+            switchesToNextEpisode: false,
+            isCancelSkip: true
+        )
+    }
+
+    private nonisolated static func makePromptAction(
+        for segment: SkipSegment,
+        duration: Double,
+        hasNextEpisode: Bool
+    ) -> PlayerSkipContextualAction {
+        switch segment.kind {
+        case .op:
+            return PlayerSkipContextualAction(
+                id: "exact_op_\(Int(segment.startTime))_\(Int(segment.endTime))",
+                kind: .op,
+                source: segment.source,
+                title: "跳过片头",
+                systemImage: "forward.end.fill",
+                targetSeconds: segment.endTime,
+                switchesToNextEpisode: false
+            )
+        case .ed:
+            let reachesEnd = duration > 0 && segment.endTime >= duration - 10
+            let shouldSwitchNext = reachesEnd && hasNextEpisode
+            return PlayerSkipContextualAction(
+                id: "exact_ed_\(Int(segment.startTime))_\(Int(segment.endTime))",
+                kind: .ed,
+                source: segment.source,
+                title: shouldSwitchNext ? "跳过片尾 · 下一集" : "跳过片尾",
+                systemImage: shouldSwitchNext ? "forward.frame.fill" : "forward.end.fill",
+                targetSeconds: shouldSwitchNext ? nil : segment.endTime,
+                switchesToNextEpisode: shouldSwitchNext
+            )
+        }
     }
 }
 
@@ -458,21 +599,59 @@ actor AniSkipService {
 
     // MARK: - AniSkip API v2
 
-    private func fetchAniSkipTimes(
+    nonisolated static func buildAniSkipURL(
         malID: Int,
         episodeNumber: Int,
-        episodeDurationSeconds: Int
-    ) async -> (op: SkipSegment?, ed: SkipSegment?) {
+        episodeLength: Int
+    ) -> URL? {
         var components = URLComponents(string: "https://api.aniskip.com/v2/skip-times/\(malID)/\(episodeNumber)")
         components?.queryItems = [
             URLQueryItem(name: "types", value: "op"),
             URLQueryItem(name: "types", value: "ed"),
             URLQueryItem(name: "types", value: "mixed-op"),
             URLQueryItem(name: "types", value: "mixed-ed"),
-            URLQueryItem(name: "episodeLength", value: String(max(0, episodeDurationSeconds)))
+            URLQueryItem(name: "episodeLength", value: String(max(0, episodeLength)))
         ]
+        return components?.url
+    }
 
-        guard let url = components?.url else { return (nil, nil) }
+    private func fetchAniSkipTimes(
+        malID: Int,
+        episodeNumber: Int,
+        episodeDurationSeconds: Int
+    ) async -> (op: SkipSegment?, ed: SkipSegment?) {
+        let normalizedDuration = max(0, episodeDurationSeconds)
+        let primary = await performAniSkipRequest(
+            malID: malID,
+            episodeNumber: episodeNumber,
+            episodeLength: normalizedDuration
+        )
+        if primary.segments.op == nil,
+           primary.segments.ed == nil,
+           primary.shouldFallbackToZeroLength,
+           normalizedDuration > 0 {
+            print("[AniSkip] No skip times for episodeLength=\(normalizedDuration); retrying with episodeLength=0")
+            return await performAniSkipRequest(
+                malID: malID,
+                episodeNumber: episodeNumber,
+                episodeLength: 0
+            ).segments
+        }
+        return primary.segments
+    }
+
+    private func performAniSkipRequest(
+        malID: Int,
+        episodeNumber: Int,
+        episodeLength: Int
+    ) async -> (segments: (op: SkipSegment?, ed: SkipSegment?), shouldFallbackToZeroLength: Bool) {
+        guard let url = Self.buildAniSkipURL(
+            malID: malID,
+            episodeNumber: episodeNumber,
+            episodeLength: episodeLength
+        ) else {
+            return ((nil, nil), false)
+        }
 
         struct AniSkipResponse: Decodable {
             struct ResultItem: Decodable {
@@ -493,15 +672,15 @@ actor AniSkipService {
 
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return (nil, nil) }
+            guard let http = response as? HTTPURLResponse else { return ((nil, nil), false) }
             if http.statusCode == 404 {
-                print("[AniSkip] No skip times found for mal=\(malID) ep=\(episodeNumber)")
-                return (nil, nil)
+                print("[AniSkip] No skip times found for mal=\(malID) ep=\(episodeNumber) length=\(episodeLength)")
+                return ((nil, nil), true)
             }
-            guard 200..<300 ~= http.statusCode else { return (nil, nil) }
+            guard 200..<300 ~= http.statusCode else { return ((nil, nil), false) }
 
             let decoded = try JSONDecoder().decode(AniSkipResponse.self, from: data)
-            guard decoded.found, let results = decoded.results else { return (nil, nil) }
+            guard decoded.found, let results = decoded.results else { return ((nil, nil), true) }
 
             var opSegment: SkipSegment?
             var edSegment: SkipSegment?
@@ -531,11 +710,12 @@ actor AniSkipService {
                 }
             }
 
-            print("[AniSkip] Loaded skip times for mal=\(malID) ep=\(episodeNumber): op=\(String(describing: opSegment)), ed=\(String(describing: edSegment))")
-            return (opSegment, edSegment)
+            let hasAnySegment = opSegment != nil || edSegment != nil
+            print("[AniSkip] Loaded skip times for mal=\(malID) ep=\(episodeNumber) length=\(episodeLength): op=\(String(describing: opSegment)), ed=\(String(describing: edSegment))")
+            return ((opSegment, edSegment), !hasAnySegment)
         } catch {
-            print("[AniSkip] Failed to fetch skip times for mal=\(malID) ep=\(episodeNumber): \(error.localizedDescription)")
-            return (nil, nil)
+            print("[AniSkip] Failed to fetch skip times for mal=\(malID) ep=\(episodeNumber) length=\(episodeLength): \(error.localizedDescription)")
+            return ((nil, nil), false)
         }
     }
 

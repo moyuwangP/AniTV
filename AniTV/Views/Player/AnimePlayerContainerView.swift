@@ -173,6 +173,15 @@ struct AnimePlayerContainerView: View {
     @State private var skipPlanTask: Task<Void, Never>?
     @State private var skipToastMessage: String?
     @State private var skipToastTask: Task<Void, Never>?
+    @State private var cancelledSegmentKinds: Set<SkipSegmentKind> = []
+    @State private var aniSkipResolvedPlaybackTime: Double?
+    @State private var isDanmakuLoadCompleted = false
+    @State private var isAniSkipLoadCompleted = false
+    @State private var hasStartupWaitTimedOut = false
+    @State private var isWaitingForInitialPlaybackGate = false
+    @State private var hasCompletedInitialStartupGate = false
+    @State private var startupWaitTask: Task<Void, Never>?
+    @State private var danmakuTask: Task<Void, Never>?
 
     let episodeInfo: BgmEpisodeInfo
     let episodes: [BgmEpisodeInfo]
@@ -455,7 +464,6 @@ struct AnimePlayerContainerView: View {
             onPlaybackCompleted?()
         }
         .onAppear {
-            setupDanmaku(episodeInfo: episodeInfo)
             hasResolvedAutoPlayback = false
             hasUserSelectedSource = false
             queuedVideoResources = []
@@ -465,8 +473,21 @@ struct AnimePlayerContainerView: View {
             didFinishPlayback = false
             didSyncCompletionToBangumi = false
             skippedSegmentKinds = []
+            cancelledSegmentKinds = []
             activeSkipAction = nil
             episodeSkipPlan = .empty
+            aniSkipResolvedPlaybackTime = nil
+            isDanmakuAvailable = true
+            isDanmakuLoadCompleted = false
+            isAniSkipLoadCompleted = false
+            hasStartupWaitTimedOut = false
+            isWaitingForInitialPlaybackGate = false
+            hasCompletedInitialStartupGate = false
+            startupWaitTask?.cancel()
+            startupWaitTask = nil
+            skipPlanTask?.cancel()
+            skipPlanTask = nil
+            setupDanmaku(episodeInfo: episodeInfo)
             isApplyingResumeSeek = false
             if let initialPlaybackPositionSeconds, initialPlaybackPositionSeconds > 0 {
                 lastPlaybackPosition = CMTime(
@@ -484,7 +505,6 @@ struct AnimePlayerContainerView: View {
             )
             Task {
                 await loadPlaybackPersistenceContext()
-                loadSkipPlan()
             }
             fetchSourcesTask?.cancel()
             fetchSourcesTask = Task { @MainActor in
@@ -498,6 +518,10 @@ struct AnimePlayerContainerView: View {
             fetchSourcesTask = nil
             playbackTask?.cancel()
             playbackTask = nil
+            startupWaitTask?.cancel()
+            startupWaitTask = nil
+            danmakuTask?.cancel()
+            danmakuTask = nil
             skipPlanTask?.cancel()
             skipPlanTask = nil
             skipToastTask?.cancel()
@@ -534,6 +558,11 @@ struct AnimePlayerContainerView: View {
         isUserInitiated: Bool
     ) {
         isAttemptingPlayback = true
+        if !hasCompletedInitialStartupGate {
+            startupWaitTask?.cancel()
+            startupWaitTask = nil
+            isWaitingForInitialPlaybackGate = false
+        }
         playbackTask?.cancel()
         playbackTask = nil
         statusObservation?.invalidate()
@@ -683,12 +712,12 @@ struct AnimePlayerContainerView: View {
                             player.seek(to: targetResumeTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
                                 DispatchQueue.main.async {
                                     isApplyingResumeSeek = false
-                                    player.play()
+                                    handlePlayerReadyForPlaybackGate()
                                 }
                             }
                         } else {
                             isApplyingResumeSeek = false
-                            player.play()
+                            handlePlayerReadyForPlaybackGate()
                         }
                     } else if item.status == .unknown {
                         print("⏳ 状态未知，正在缓冲...")
@@ -928,6 +957,60 @@ struct AnimePlayerContainerView: View {
             fallbackOPSkipSeconds = AniTVDatabase.defaultFallbackOPSkipSeconds
             print("Failed to load playback persistence context: \(error)")
         }
+        evaluateSkipDecisionNow()
+    }
+
+    @MainActor
+    private func handlePlayerReadyForPlaybackGate() {
+        if !isAniSkipLoadCompleted && skipPlanTask == nil {
+            loadSkipPlan()
+        }
+
+        if hasCompletedInitialStartupGate || (isDanmakuLoadCompleted && isAniSkipLoadCompleted) {
+            hasCompletedInitialStartupGate = true
+            isWaitingForInitialPlaybackGate = false
+            startupWaitTask?.cancel()
+            startupWaitTask = nil
+            player.play()
+            evaluateSkipDecisionNow()
+            return
+        }
+
+        guard !isWaitingForInitialPlaybackGate else { return }
+        isWaitingForInitialPlaybackGate = true
+        startupWaitTask?.cancel()
+        startupWaitTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            hasStartupWaitTimedOut = true
+            completeStartupPlaybackGate()
+        }
+    }
+
+    @MainActor
+    private func markDanmakuLoadCompleted() {
+        guard !isDanmakuLoadCompleted else { return }
+        isDanmakuLoadCompleted = true
+        checkStartupPlaybackGate()
+    }
+
+    @MainActor
+    private func checkStartupPlaybackGate() {
+        guard isWaitingForInitialPlaybackGate else { return }
+        if isDanmakuLoadCompleted && isAniSkipLoadCompleted {
+            completeStartupPlaybackGate()
+        }
+    }
+
+    @MainActor
+    private func completeStartupPlaybackGate() {
+        guard isWaitingForInitialPlaybackGate else { return }
+        isWaitingForInitialPlaybackGate = false
+        hasCompletedInitialStartupGate = true
+        startupWaitTask?.cancel()
+        startupWaitTask = nil
+        player.play()
+        evaluateSkipDecisionNow()
     }
 
     private func loadSkipPlan() {
@@ -949,6 +1032,16 @@ struct AnimePlayerContainerView: View {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 episodeSkipPlan = plan
+                isAniSkipLoadCompleted = true
+                if hasCompletedInitialStartupGate,
+                   player.currentItem?.status == .readyToPlay,
+                   !isApplyingResumeSeek,
+                   let currentPos = validatedPlaybackPosition(from: player.currentTime()) {
+                    aniSkipResolvedPlaybackTime = currentPos.seconds
+                } else {
+                    aniSkipResolvedPlaybackTime = nil
+                }
+                checkStartupPlaybackGate()
                 evaluateSkipDecisionNow()
             }
         }
@@ -956,6 +1049,8 @@ struct AnimePlayerContainerView: View {
 
     private func evaluateSkipDecisionNow() {
         guard !isSourcePanelPresented,
+              !isWaitingForInitialPlaybackGate,
+              !isApplyingResumeSeek,
               player.currentItem?.status == .readyToPlay,
               let validTime = validatedPlaybackPosition(from: player.currentTime()) else {
             if activeSkipAction != nil {
@@ -974,7 +1069,10 @@ struct AnimePlayerContainerView: View {
             mode: skipOPEDMode,
             fallbackOPSkipSeconds: fallbackOPSkipSeconds,
             hasNextEpisode: hasNextEpisode,
-            skippedKinds: skippedSegmentKinds
+            skippedKinds: skippedSegmentKinds,
+            cancelledKinds: cancelledSegmentKinds,
+            aniSkipResolvedPlaybackTime: aniSkipResolvedPlaybackTime,
+            hasAniSkipResolvedOrTimedOut: isAniSkipLoadCompleted || hasStartupWaitTimedOut
         )
 
         switch decision {
@@ -1013,6 +1111,13 @@ struct AnimePlayerContainerView: View {
     }
 
     private func handlePerformSkipAction(_ action: PlayerSkipContextualAction) {
+        if action.isCancelSkip {
+            cancelledSegmentKinds.insert(action.kind)
+            activeSkipAction = nil
+            showSkipToast(action.kind == .op ? "已取消自动跳过片头" : "已取消自动跳过片尾")
+            return
+        }
+
         skippedSegmentKinds.insert(action.kind)
         activeSkipAction = nil
 
@@ -1084,6 +1189,7 @@ struct AnimePlayerContainerView: View {
             try? await AniTVDatabase.deleteSubjectSkipPreference(forSubjectID: subjectID, in: database)
             await MainActor.run {
                 skippedSegmentKinds.remove(.op)
+                cancelledSegmentKinds.remove(.op)
                 showSkipToast("已清除本番片头记忆")
                 loadSkipPlan()
             }
@@ -1200,7 +1306,8 @@ struct AnimePlayerContainerView: View {
     }
 
     private func setupDanmaku(episodeInfo: BgmEpisodeInfo) {
-        Task {
+        danmakuTask?.cancel()
+        danmakuTask = Task {
             do {
                 var candidateSorts: [Double] = []
                 if episodeInfo.ep > 0 {
@@ -1216,6 +1323,7 @@ struct AnimePlayerContainerView: View {
                     targetSorts: candidateSorts,
                     targetAirDate: episodeInfo.airdate
                 )
+                guard !Task.isCancelled else { return }
                 let candidateStrings = candidateSorts.map { String(Int($0)) }
                 var matchedEpisode: DanDanPlayEpisode? = nil
 
@@ -1291,6 +1399,7 @@ struct AnimePlayerContainerView: View {
                             if !success {
                                 self.isDanmakuAvailable = false
                             }
+                            self.markDanmakuLoadCompleted()
                         }
                     }
                     let manager = DanmuViewManager(provider: provider)
@@ -1304,12 +1413,15 @@ struct AnimePlayerContainerView: View {
                     print("[DanDanPlay] Could not find episode matching \(candidateStrings) in bgmId \(episodeInfo.subjectId)")
                     await MainActor.run {
                         self.isDanmakuAvailable = false
+                        self.markDanmakuLoadCompleted()
                     }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 print("[DanDanPlay] Failed to get bangumi details for bgmId \(episodeInfo.subjectId): \(error)")
                 await MainActor.run {
                     self.isDanmakuAvailable = false
+                    self.markDanmakuLoadCompleted()
                 }
             }
         }
