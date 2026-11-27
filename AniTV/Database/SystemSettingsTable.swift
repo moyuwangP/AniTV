@@ -47,7 +47,7 @@ extension AniTVDatabase {
     nonisolated static let defaultDanmuApiToken = ""
     nonisolated static let playbackSearchConcurrencySettingKey = "media_source.search_concurrency"
     nonisolated static let defaultPlaybackSearchConcurrency = 5
-    nonisolated static let defaultMediaSourceNameSettingKey = "media_source.default_source_name"
+    nonisolated static let mediaSourceOrderSettingKey = "media_source.custom_order"
     nonisolated static let bangumiOAuthRedirectURISettingKey = "bangumi_oauth_redirect_uri"
     nonisolated static let bangumiOAuthRefreshBlockedSettingKey = "bangumi_oauth_refresh_blocked"
     nonisolated static let nsfwDisplayModeSettingKey = "profile.nsfw_display_mode"
@@ -134,11 +134,13 @@ extension AniTVDatabase {
                 in: db
             )
         }
-        migrator.registerMigration("Seed default media source setting") { db in
+        migrator.registerMigration("Seed default media source setting") { _ in
+        }
+        migrator.registerMigration("Seed media source custom order setting") { db in
             try upsertSystemSetting(
-                key: defaultMediaSourceNameSettingKey,
-                value: "",
-                valueType: "string",
+                key: mediaSourceOrderSettingKey,
+                value: "[]",
+                valueType: "json",
                 in: db
             )
         }
@@ -534,29 +536,47 @@ extension AniTVDatabase {
         return defaultDanmuApiToken
     }
 
-    nonisolated static func defaultMediaSourceName(
+    nonisolated static func mediaSourceOrder(
         in database: any DatabaseWriter
-    ) async throws -> String? {
-        let value = try await systemSettingValue(
-            forKey: defaultMediaSourceNameSettingKey,
+    ) async throws -> [String] {
+        guard let raw = try await systemSettingValue(
+            forKey: mediaSourceOrderSettingKey,
             in: database
-        )?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+        ),
+        let data = raw.data(using: .utf8),
+        let names = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
 
-        guard let value, !value.isEmpty else { return nil }
-        return value
+        var seen = Set<String>()
+        var normalized: [String] = []
+        for name in names {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            normalized.append(trimmed)
+        }
+        return normalized
     }
 
-    nonisolated static func setDefaultMediaSourceName(
-        _ name: String?,
+    nonisolated static func setMediaSourceOrder(
+        _ order: [String],
         in database: any DatabaseWriter
     ) async throws {
-        let normalized = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var seen = Set<String>()
+        var normalized: [String] = []
+        for name in order {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            normalized.append(trimmed)
+        }
+
+        let data = try JSONEncoder().encode(normalized)
+        let json = String(data: data, encoding: .utf8) ?? "[]"
         try await database.write { db in
             try upsertSystemSetting(
-                key: defaultMediaSourceNameSettingKey,
-                value: normalized,
-                valueType: "string",
+                key: mediaSourceOrderSettingKey,
+                value: json,
+                valueType: "json",
                 in: db
             )
         }

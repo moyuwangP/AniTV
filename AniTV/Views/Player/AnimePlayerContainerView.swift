@@ -164,8 +164,6 @@ struct AnimePlayerContainerView: View {
     @State private var statusObservation: NSKeyValueObservation?
     @State private var danmuManager: DanmuViewManager?
     @State private var isDanmakuAvailable = true
-    @State private var defaultMediaSourceName: String?
-    @State private var isWaitingForDefaultSource = false
     @State private var skipOPEDMode: SkipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
     @State private var fallbackOPSkipSeconds: Int = AniTVDatabase.defaultFallbackOPSkipSeconds
     @State private var episodeSkipPlan: EpisodeSkipPlan = .empty
@@ -275,39 +273,57 @@ struct AnimePlayerContainerView: View {
         return 2 // 未标注语言保持原有相对顺序
     }
 
-    nonisolated static func prioritizedMediaSourceConfigs(
-        _ configs: [MediaSourceConfig],
-        defaultSourceName: String?
-    ) -> [MediaSourceConfig] {
-        let normalizedDefault = defaultSourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated static func prioritizedByCustomOrder<T>(
+        _ items: [T],
+        customOrder: [String],
+        name: (T) -> String,
+        tieBreakPriority: (T) -> Int = { _ in 0 }
+    ) -> [T] {
+        var orderIndexByName: [String: Int] = [:]
+        for rawName in customOrder {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, orderIndexByName[trimmed] == nil else { continue }
+            orderIndexByName[trimmed] = orderIndexByName.count
+        }
 
-        var pinned: MediaSourceConfig?
-        var remaining: [(offset: Int, config: MediaSourceConfig)] = []
+        var ordered: [(orderIndex: Int, offset: Int, item: T)] = []
+        var unlisted: [(priority: Int, offset: Int, item: T)] = []
 
-        for (index, config) in configs.enumerated() {
-            if pinned == nil,
-               let normalizedDefault,
-               !normalizedDefault.isEmpty,
-               config.arguments?.name == normalizedDefault {
-                pinned = config
+        for (offset, item) in items.enumerated() {
+            let trimmedName = name(item).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let orderIndex = orderIndexByName[trimmedName] {
+                ordered.append((orderIndex, offset, item))
             } else {
-                remaining.append((index, config))
+                unlisted.append((tieBreakPriority(item), offset, item))
             }
         }
 
-        let sortedRemaining = remaining.sorted { lhs, rhs in
-            let lhsPriority = subtitleLanguageSortPriority(text: lhs.config.arguments?.name ?? "")
-            let rhsPriority = subtitleLanguageSortPriority(text: rhs.config.arguments?.name ?? "")
-            if lhsPriority != rhsPriority {
-                return lhsPriority < rhsPriority
+        ordered.sort { lhs, rhs in
+            if lhs.orderIndex != rhs.orderIndex {
+                return lhs.orderIndex < rhs.orderIndex
             }
             return lhs.offset < rhs.offset
-        }.map(\.config)
-
-        if let pinned {
-            return [pinned] + sortedRemaining
         }
-        return sortedRemaining
+        unlisted.sort { lhs, rhs in
+            if lhs.priority != rhs.priority {
+                return lhs.priority < rhs.priority
+            }
+            return lhs.offset < rhs.offset
+        }
+
+        return ordered.map(\.item) + unlisted.map(\.item)
+    }
+
+    nonisolated static func prioritizedMediaSourceConfigs(
+        _ configs: [MediaSourceConfig],
+        customOrder: [String]
+    ) -> [MediaSourceConfig] {
+        prioritizedByCustomOrder(
+            configs,
+            customOrder: customOrder,
+            name: { $0.arguments?.name ?? "" },
+            tieBreakPriority: { subtitleLanguageSortPriority(text: $0.arguments?.name ?? "") }
+        )
     }
 
     nonisolated static func prioritizedMediaMatches(_ matches: [MediaMatch]) -> [MediaMatch] {
@@ -398,24 +414,13 @@ struct AnimePlayerContainerView: View {
             }
 
             if isSourcePanelPresented {
-                ZStack(alignment: .top) {
-                    LinearGradient(
-                        colors: [
-                            Color.black.opacity(0.68),
-                            Color.black.opacity(0.32),
-                            Color.clear
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 640)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-
+                VStack(spacing: 0) {
                     SourcePanelOverlayContainer(model: sourcePanelModel)
                         .id(sourcePanelPresentationID)
-                        .frame(width: 1180, height: 476)
-                        .padding(.top, 44)
+                        .frame(width: 1760, height: 360)
+                        .padding(.top, 0)
+
+                    Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -475,11 +480,7 @@ struct AnimePlayerContainerView: View {
             configurePlaybackProgressTracking()
             sourcePanelModel.update(
                 sources: videoSources,
-                sessionTitle: sessionTitle,
-                episodeLabel: episodeLabel,
-                defaultSourceName: defaultMediaSourceName,
-                onSourceSelected: handleUserSelectedResource,
-                onSetDefaultSource: handleSetDefaultMediaSource
+                onSourceSelected: handleUserSelectedResource
             )
             Task {
                 await loadPlaybackPersistenceContext()
@@ -515,13 +516,6 @@ struct AnimePlayerContainerView: View {
         }
     }
 
-    private func handleSetDefaultMediaSource(_ name: String?) {
-        defaultMediaSourceName = name
-        Task {
-            try? await AniTVDatabase.setDefaultMediaSourceName(name, in: database)
-        }
-    }
-
     private func handleUserSelectedResource(sourceIndex: Int, resourceIndex: Int, resource: VideoResource) {
         hasUserSelectedSource = true
         hasResolvedAutoPlayback = true
@@ -550,9 +544,6 @@ struct AnimePlayerContainerView: View {
 
     private func attemptNextQueuedResourceIfNeeded() {
         guard !hasUserSelectedSource, !hasResolvedAutoPlayback, !isAttemptingPlayback else { return }
-        if isWaitingForDefaultSource {
-            return
-        }
 
         while !queuedVideoResources.isEmpty {
             let next = queuedVideoResources.removeFirst()
@@ -739,11 +730,7 @@ struct AnimePlayerContainerView: View {
             videoSources = []
             sourcePanelModel.update(
                 sources: videoSources,
-                sessionTitle: sessionTitle,
-                episodeLabel: episodeLabel,
-                defaultSourceName: defaultMediaSourceName,
-                onSourceSelected: handleUserSelectedResource,
-                onSetDefaultSource: handleSetDefaultMediaSource
+                onSourceSelected: handleUserSelectedResource
             )
             sourcePanelModel.setLoadingSources(Set<Int>())
             return nil
@@ -751,25 +738,16 @@ struct AnimePlayerContainerView: View {
 
         let configuredConcurrency = (try? await AniTVDatabase.playbackSearchConcurrency(in: database)) ?? sourceFetchConcurrency
         let effectiveConcurrency = max(1, configuredConcurrency)
-        let savedDefaultSourceName = try? await AniTVDatabase.defaultMediaSourceName(in: database)
-        defaultMediaSourceName = savedDefaultSourceName
+        let savedSourceOrder = (try? await AniTVDatabase.mediaSourceOrder(in: database)) ?? []
 
-        let orderedRemoteConfigs = Self.prioritizedMediaSourceConfigs(rawConfigs, defaultSourceName: savedDefaultSourceName)
-        var unifiedSources: [UnifiedFetchSource] =
+        let orderedRemoteConfigs = Self.prioritizedMediaSourceConfigs(rawConfigs, customOrder: [])
+        let baselineUnifiedSources: [UnifiedFetchSource] =
             localSources.map { .local($0) } + orderedRemoteConfigs.map { .remote($0) }
-
-        if let savedDefaultSourceName, !savedDefaultSourceName.isEmpty,
-           let preferredIndex = unifiedSources.firstIndex(where: { $0.displayName == savedDefaultSourceName }),
-           preferredIndex > 0 {
-            let preferred = unifiedSources.remove(at: preferredIndex)
-            unifiedSources.insert(preferred, at: 0)
-        }
-
-        let hasPinnedDefaultSourceAtZero: Bool = {
-            guard let savedDefaultSourceName, !savedDefaultSourceName.isEmpty else { return false }
-            return unifiedSources.first?.displayName == savedDefaultSourceName
-        }()
-        isWaitingForDefaultSource = hasPinnedDefaultSourceAtZero
+        let unifiedSources = Self.prioritizedByCustomOrder(
+            baselineUnifiedSources,
+            customOrder: savedSourceOrder,
+            name: { $0.displayName }
+        )
 
         let indexedSources = Array(unifiedSources.enumerated())
 
@@ -780,11 +758,7 @@ struct AnimePlayerContainerView: View {
         }
         sourcePanelModel.update(
             sources: videoSources,
-            sessionTitle: sessionTitle,
-            episodeLabel: episodeLabel,
-            defaultSourceName: savedDefaultSourceName,
-            onSourceSelected: handleUserSelectedResource,
-            onSetDefaultSource: handleSetDefaultMediaSource
+            onSourceSelected: handleUserSelectedResource
         )
         sourcePanelModel.setLoadingSources(Set(indexedSources.map(\.0)))
 
@@ -878,9 +852,6 @@ struct AnimePlayerContainerView: View {
                     )
                     sourcePanelModel.markSourceLoaded(index)
                     enqueueResources(resources, forSourceIndex: index)
-                    if index == 0 && isWaitingForDefaultSource {
-                        isWaitingForDefaultSource = false
-                    }
                     sourcePanelModel.update(
                         sources: videoSources,
                         onSourceSelected: handleUserSelectedResource
@@ -890,10 +861,6 @@ struct AnimePlayerContainerView: View {
             }
         }
 
-        if isWaitingForDefaultSource {
-            isWaitingForDefaultSource = false
-            attemptNextQueuedResourceIfNeeded()
-        }
         return nil
     }
     

@@ -193,15 +193,15 @@ final class AniTVTests: XCTestCase {
         UserDefaults.standard.set(true, forKey: AniTVDatabase.lastDanmakuEnabledSettingKey)
     }
 
-    func testDanmakuDisplayAreaAndDefaultMediaSourcePersistence() async throws {
+    func testDanmakuDisplayAreaAndMediaSourceOrderPersistence() async throws {
         let database = try AniTVDatabase.makeDefaultDatabase()
         let previousArea = try await AniTVDatabase.danmakuDisplayArea(in: database)
-        let previousDefaultSource = try await AniTVDatabase.defaultMediaSourceName(in: database)
+        let previousOrder = try await AniTVDatabase.mediaSourceOrder(in: database)
 
         defer {
             Task {
                 try? await AniTVDatabase.setDanmakuDisplayArea(previousArea, in: database)
-                try? await AniTVDatabase.setDefaultMediaSourceName(previousDefaultSource, in: database)
+                try? await AniTVDatabase.setMediaSourceOrder(previousOrder, in: database)
             }
         }
 
@@ -217,17 +217,17 @@ final class AniTVTests: XCTestCase {
         await AniTVDatabase.syncDanmakuSettingsToUserDefaults(in: database)
         XCTAssertEqual(Double(AniTVDatabase.resolvedInitialDanmakuDisplayArea()), 0.5, accuracy: 0.001)
 
-        // 2. Default media source persistence
-        try await AniTVDatabase.setDefaultMediaSourceName("GiriGiri", in: database)
-        let storedSource = try await AniTVDatabase.defaultMediaSourceName(in: database)
-        XCTAssertEqual(storedSource, "GiriGiri")
+        // 2. Custom media source order persistence (deduplicated & trimmed)
+        try await AniTVDatabase.setMediaSourceOrder([" GiriGiri ", "Alpha", "GiriGiri", "", "Beta"], in: database)
+        let storedOrder = try await AniTVDatabase.mediaSourceOrder(in: database)
+        XCTAssertEqual(storedOrder, ["GiriGiri", "Alpha", "Beta"])
 
-        try await AniTVDatabase.setDefaultMediaSourceName(nil, in: database)
-        let clearedSource = try await AniTVDatabase.defaultMediaSourceName(in: database)
-        XCTAssertNil(clearedSource)
+        try await AniTVDatabase.setMediaSourceOrder([], in: database)
+        let clearedOrder = try await AniTVDatabase.mediaSourceOrder(in: database)
+        XCTAssertEqual(clearedOrder, [])
     }
 
-    func testPrioritizedMediaSourceConfigsMovesDefaultToFront() throws {
+    func testPrioritizedMediaSourceConfigsUsesCustomOrder() throws {
         let makeConfig: (String) -> MediaSourceConfig = { name in
             let json = """
             {
@@ -258,15 +258,18 @@ final class AniTVTests: XCTestCase {
         }
 
         let configs = [makeConfig("Alpha"), makeConfig("Beta"), makeConfig("Gamma")]
-        let reordered = AnimePlayerContainerView.prioritizedMediaSourceConfigs(configs, defaultSourceName: "Gamma")
+        let reordered = AnimePlayerContainerView.prioritizedMediaSourceConfigs(configs, customOrder: ["Gamma", "Alpha"])
         XCTAssertEqual(reordered.compactMap { $0.arguments?.name }, ["Gamma", "Alpha", "Beta"])
 
-        let unchanged = AnimePlayerContainerView.prioritizedMediaSourceConfigs(configs, defaultSourceName: "Missing")
-        XCTAssertEqual(unchanged.compactMap { $0.arguments?.name }, ["Alpha", "Beta", "Gamma"])
+        let missingOnly = AnimePlayerContainerView.prioritizedMediaSourceConfigs(configs, customOrder: ["Missing"])
+        XCTAssertEqual(missingOnly.compactMap { $0.arguments?.name }, ["Alpha", "Beta", "Gamma"])
 
         let langConfigs = [makeConfig("源A-繁中"), makeConfig("源B-默认"), makeConfig("源C-简中")]
-        let langSorted = AnimePlayerContainerView.prioritizedMediaSourceConfigs(langConfigs, defaultSourceName: nil)
+        let langSorted = AnimePlayerContainerView.prioritizedMediaSourceConfigs(langConfigs, customOrder: [])
         XCTAssertEqual(langSorted.compactMap { $0.arguments?.name }, ["源C-简中", "源B-默认", "源A-繁中"])
+
+        let customOverLang = AnimePlayerContainerView.prioritizedMediaSourceConfigs(langConfigs, customOrder: ["源A-繁中"])
+        XCTAssertEqual(customOverLang.compactMap { $0.arguments?.name }, ["源A-繁中", "源C-简中", "源B-默认"])
     }
 
     func testSimplifiedChineseRoutesSortedAboveTraditional() throws {
