@@ -1115,7 +1115,7 @@ struct SettingsView: View {
 
     private var danmuApiSummaryLabel: String {
         let trimmed = danmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "未配置" }
+        guard !trimmed.isEmpty else { return "默认 (官方)" }
         if let url = URL(string: trimmed.contains("://") ? trimmed : "http://\(trimmed)"),
            let host = url.host, !host.isEmpty {
             if let port = url.port {
@@ -1465,8 +1465,15 @@ private struct DanmuAPISettingsSheet: View {
         self.onCancel = onCancel
     }
 
+    private var isUsingOfficialAPI: Bool {
+        baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var resolvedPreviewURL: String {
-        DanDanPlayAPI.buildEndpointURL(
+        if isUsingOfficialAPI {
+            return "\(DanDanPlayAPI.officialBaseURL)/api/v2/..."
+        }
+        return DanDanPlayAPI.buildEndpointURL(
             baseURL: baseURL,
             token: token,
             apiPath: "/search/episodes"
@@ -1476,14 +1483,18 @@ private struct DanmuAPISettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("开源弹幕服务（huangxd-/danmu_api）") {
-                    TextField("服务器地址（如：https://danmu.tdhxnp.com/APTX4869）", text: $baseURL)
+                Section {
+                    TextField("服务器地址（留空则使用官方弹弹 play API）", text: $baseURL)
                         .autocorrectionDisabled()
-                    TextField("访问 Token（若地址已包含 Token 请留空）", text: $token)
+                    TextField("访问 Token（仅自建 danmu_api 需要，官方模式留空）", text: $token)
                         .autocorrectionDisabled()
+                } header: {
+                    Text("弹幕服务（留空默认官方 API，可配自建 danmu_api）")
+                } footer: {
+                    Text("不填写服务器地址时默认直连官方 api.dandanplay.net；填写自建 huangxd-/danmu_api 地址则切换为第三方服务，清空保存可切回官方模式。")
                 }
 
-                Section("接口预览") {
+                Section(isUsingOfficialAPI ? "当前模式：官方弹弹 play API" : "当前模式：自定义 danmu_api") {
                     Text(resolvedPreviewURL)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1517,16 +1528,24 @@ private struct DanmuAPISettingsSheet: View {
                         if isTesting {
                             ProgressView()
                         } else {
-                            Label("测试连接", systemImage: "network")
+                            Label(isUsingOfficialAPI ? "测试官方 API 连接" : "测试自定义服务连接", systemImage: "network")
                         }
                     }
-                    .disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
+                    .disabled(isTesting)
 
                     Button {
                         DanDanPlayCacheManager.shared.clearAllCache()
                         testStatus = "已清空本地弹幕缓存"
                     } label: {
                         Label("清空弹幕缓存", systemImage: "trash")
+                    }
+
+                    if !isUsingOfficialAPI || !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            onSave("", "")
+                        } label: {
+                            Label("恢复默认（官方 API）", systemImage: "arrow.counterclockwise")
+                        }
                     }
 
                     Button {

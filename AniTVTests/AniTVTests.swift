@@ -7,6 +7,7 @@
 
 import AVFoundation
 import CoreMedia
+import CryptoKit
 import Foundation
 import XCTest
 @testable import AniTV
@@ -532,6 +533,10 @@ final class AniTVTests: XCTestCase {
             DanDanPlayAPI.stripDanmuAPITitleSuffix("葬送的芙莉莲(2023)【TV动画】from dandan"),
             "葬送的芙莉莲"
         )
+        XCTAssertEqual(
+            DanDanPlayAPI.stripDanmuAPITitleSuffix("某部动画 (未知)【OVA】from bili"),
+            "某部动画"
+        )
         let season1 = DanmuAPISearchAnimeItem(
             animeId: 17617,
             animeTitle: "葬送的芙莉莲(2023)【TV动画】from dandan",
@@ -581,5 +586,97 @@ final class AniTVTests: XCTestCase {
         XCTAssertEqual(decoded.comments.count, 2)
         XCTAssertEqual(decoded.comments[0].cid, 0)
         XCTAssertEqual(decoded.comments[1].cid, 42)
+    }
+
+    func testDanDanPlayDualModeResolutionAndOfficialAuth() async throws {
+        // 1. Default endpoint constant is empty so unconfigured mode uses official DanDanPlay API
+        XCTAssertEqual(AniTVDatabase.defaultDanmuApiBaseURL, "")
+
+        // 2. Mode resolution switches cleanly between official and custom danmu_api
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(baseURL: "", token: ""), .official)
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(baseURL: "   ", token: "abc"), .official)
+        XCTAssertEqual(
+            DanDanPlayAPI.resolveServerMode(baseURL: " https://danmu.example.com ", token: " token123 "),
+            .custom(baseURL: "https://danmu.example.com", token: "token123")
+        )
+
+        // 3. Official endpoint URL and signPath construction
+        let bangumiEndpoint = DanDanPlayAPI.buildOfficialEndpointURL(apiPath: "/bangumi/bgmtv/400602")
+        XCTAssertEqual(bangumiEndpoint?.url.absoluteString, "https://api.dandanplay.net/api/v2/bangumi/bgmtv/400602")
+        XCTAssertEqual(bangumiEndpoint?.signPath, "/api/v2/bangumi/bgmtv/400602")
+
+        let commentEndpoint = DanDanPlayAPI.buildOfficialEndpointURL(
+            apiPath: "/comment/10009",
+            queryItems: [
+                URLQueryItem(name: "withRelated", value: "true"),
+                URLQueryItem(name: "chConvert", value: "1")
+            ]
+        )
+        XCTAssertEqual(
+            commentEndpoint?.url.absoluteString,
+            "https://api.dandanplay.net/api/v2/comment/10009?withRelated=true&chConvert=1"
+        )
+        // Signature path must exclude query parameters
+        XCTAssertEqual(commentEndpoint?.signPath, "/api/v2/comment/10009")
+
+        // 4. Official SHA256 signature header generation
+        let headers = DanDanPlayAPI.generateOfficialAuthHeaders(
+            for: "/api/v2/bangumi/bgmtv/400602",
+            appId: "testAppId",
+            appSecret: "testSecret",
+            timestamp: 1700000000
+        )
+        let expectedDigest = SHA256.hash(data: Data("testAppId1700000000/api/v2/bangumi/bgmtv/400602testSecret".utf8))
+        let expectedSignature = Data(expectedDigest).base64EncodedString()
+        XCTAssertEqual(headers["X-AppId"], "testAppId")
+        XCTAssertEqual(headers["X-Timestamp"], "1700000000")
+        XCTAssertEqual(headers["X-Signature"], expectedSignature)
+        XCTAssertEqual(headers["Accept"], "application/json")
+
+        // 5. Database + UserDefaults mode switching (empty <-> custom URL)
+        let database = try AniTVDatabase.makeDefaultDatabase()
+        let previousURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        let previousToken = try await AniTVDatabase.danmuApiToken(in: database)
+        let previousUDURL = UserDefaults.standard.string(forKey: AniTVDatabase.danmuApiBaseURLSettingKey)
+        let previousUDToken = UserDefaults.standard.string(forKey: AniTVDatabase.danmuApiTokenSettingKey)
+
+        defer {
+            if let previousUDURL {
+                UserDefaults.standard.set(previousUDURL, forKey: AniTVDatabase.danmuApiBaseURLSettingKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AniTVDatabase.danmuApiBaseURLSettingKey)
+            }
+            if let previousUDToken {
+                UserDefaults.standard.set(previousUDToken, forKey: AniTVDatabase.danmuApiTokenSettingKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AniTVDatabase.danmuApiTokenSettingKey)
+            }
+            Task {
+                try? await AniTVDatabase.setDanmuApiBaseURL(previousURL, in: database)
+                try? await AniTVDatabase.setDanmuApiToken(previousToken, in: database)
+            }
+        }
+
+        try await AniTVDatabase.setDanmuApiBaseURL("", in: database)
+        try await AniTVDatabase.setDanmuApiToken("", in: database)
+        let emptyStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        XCTAssertEqual(emptyStoredURL, "")
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(), .official)
+
+        try await AniTVDatabase.setDanmuApiBaseURL("https://danmu.example.com", in: database)
+        try await AniTVDatabase.setDanmuApiToken("secret-token", in: database)
+        let customStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        XCTAssertEqual(customStoredURL, "https://danmu.example.com")
+        XCTAssertEqual(
+            DanDanPlayAPI.resolveServerMode(),
+            .custom(baseURL: "https://danmu.example.com", token: "secret-token")
+        )
+
+        // Clearing back to empty restores official mode
+        try await AniTVDatabase.setDanmuApiBaseURL("", in: database)
+        try await AniTVDatabase.setDanmuApiToken("", in: database)
+        let resetStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        XCTAssertEqual(resetStoredURL, "")
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(), .official)
     }
 }

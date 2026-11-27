@@ -42,7 +42,7 @@ extension AniTVDatabase {
     nonisolated static let danmakuDisplayAreaSettingKey = "player.danmaku_display_area"
     nonisolated static let defaultDanmakuDisplayArea = 1.0
     nonisolated static let danmuApiBaseURLSettingKey = "danmaku.danmu_api_base_url"
-    nonisolated static let defaultDanmuApiBaseURL = "https://danmu.tdhxnp.com/APTX4869"
+    nonisolated static let defaultDanmuApiBaseURL = ""
     nonisolated static let danmuApiTokenSettingKey = "danmaku.danmu_api_token"
     nonisolated static let defaultDanmuApiToken = ""
     nonisolated static let playbackSearchConcurrencySettingKey = "media_source.search_concurrency"
@@ -171,12 +171,12 @@ extension AniTVDatabase {
             )
         }
         migrator.registerMigration("Populate default danmu_api endpoint if empty") { db in
-            let currentURL = try String.fetchOne(
+            let existing = try String.fetchOne(
                 db,
                 sql: "SELECT \"value\" FROM \"system_settings\" WHERE \"key\" = ? LIMIT 1",
                 arguments: [danmuApiBaseURLSettingKey]
-            )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if currentURL.isEmpty {
+            )
+            if existing == nil {
                 try upsertSystemSetting(
                     key: danmuApiBaseURLSettingKey,
                     value: defaultDanmuApiBaseURL,
@@ -475,10 +475,7 @@ extension AniTVDatabase {
             in: database
         )?
         .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value, !value.isEmpty {
-            return value
-        }
-        return defaultDanmuApiBaseURL
+        return value ?? defaultDanmuApiBaseURL
     }
 
     nonisolated static func setDanmuApiBaseURL(
@@ -527,10 +524,7 @@ extension AniTVDatabase {
     nonisolated static func resolvedDanmuApiBaseURL() -> String {
         let stored = UserDefaults.standard.string(forKey: danmuApiBaseURLSettingKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let stored, !stored.isEmpty {
-            return stored
-        }
-        return defaultDanmuApiBaseURL
+        return stored ?? defaultDanmuApiBaseURL
     }
 
     nonisolated static func resolvedDanmuApiToken() -> String {

@@ -2,11 +2,18 @@
 //  DanDanPlayAPI.swift
 //  AniTV
 //
-//  Open-source danmu_api client (https://github.com/huangxd-/danmu_api),
-//  compatible with DanDanPlay v2 API without requiring commercial AppId/AppSecret.
+//  Supports dual danmaku server mode:
+//  - Official DanDanPlay API (https://api.dandanplay.net) with SHA256 signature auth (default)
+//  - Self-hosted open-source danmu_api (https://github.com/huangxd-/danmu_api) when configured
 //
 
+import CryptoKit
 import Foundation
+
+enum DanmakuServerMode: Equatable, Sendable {
+    case official
+    case custom(baseURL: String, token: String)
+}
 
 enum DanDanPlayError: Error, LocalizedError {
     case notConfigured
@@ -33,10 +40,61 @@ enum DanDanPlayError: Error, LocalizedError {
 
 final class DanDanPlayAPI {
     static let shared = DanDanPlayAPI()
+    nonisolated static let officialBaseURL = "https://api.dandanplay.net"
 
     private init() {}
 
-    // MARK: - Endpoint Resolution
+    // MARK: - Mode & Endpoint Resolution
+
+    nonisolated static func resolveServerMode(
+        baseURL: String = AniTVDatabase.resolvedDanmuApiBaseURL(),
+        token: String = AniTVDatabase.resolvedDanmuApiToken()
+    ) -> DanmakuServerMode {
+        let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBaseURL.isEmpty else {
+            return .official
+        }
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .custom(baseURL: trimmedBaseURL, token: trimmedToken)
+    }
+
+    nonisolated static func buildOfficialEndpointURL(
+        apiPath: String,
+        queryItems: [URLQueryItem] = []
+    ) -> (url: URL, signPath: String)? {
+        let cleanPath = apiPath.hasPrefix("/") ? apiPath : "/\(apiPath)"
+        let signPath = "/api/v2\(cleanPath)"
+        guard var components = URLComponents(string: officialBaseURL + signPath) else {
+            return nil
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        guard let url = components.url else {
+            return nil
+        }
+        return (url, signPath)
+    }
+
+    nonisolated static func generateOfficialAuthHeaders(
+        for path: String,
+        appId: String,
+        appSecret: String,
+        timestamp: Int = Int(Date().timeIntervalSince1970)
+    ) -> [String: String] {
+        let timestampString = String(timestamp)
+        let dataString = appId + timestampString + path + appSecret
+        let data = Data(dataString.utf8)
+        let hash = SHA256.hash(data: data)
+        let signature = Data(hash).base64EncodedString()
+
+        return [
+            "X-AppId": appId,
+            "X-Timestamp": timestampString,
+            "X-Signature": signature,
+            "Accept": "application/json"
+        ]
+    }
 
     /// Builds a `danmu_api` endpoint URL supporting:
     /// - `https://danmu.tdhxnp.com/APTX4869` (token already in path) -> `https://danmu.tdhxnp.com/APTX4869/api/v2/...`
@@ -96,15 +154,6 @@ final class DanDanPlayAPI {
         return components.url
     }
 
-    private func currentServerConfig() throws -> (baseURL: String, token: String) {
-        let baseURL = AniTVDatabase.resolvedDanmuApiBaseURL()
-        let token = AniTVDatabase.resolvedDanmuApiToken()
-        guard !baseURL.isEmpty else {
-            throw DanDanPlayError.notConfigured
-        }
-        return (baseURL, token)
-    }
-
     private func makeJSONRequest(
         url: URL,
         method: String = "GET",
@@ -123,20 +172,55 @@ final class DanDanPlayAPI {
         return request
     }
 
+    private func makeOfficialJSONRequest(
+        url: URL,
+        signPath: String,
+        timeout: TimeInterval = 45
+    ) -> URLRequest {
+        var request = makeJSONRequest(url: url, timeout: timeout)
+        let authHeaders = Self.generateOfficialAuthHeaders(
+            for: signPath,
+            appId: AppConfig.danDanPlayAppId,
+            appSecret: AppConfig.danDanPlayAppSecret
+        )
+        for (key, value) in authHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        return request
+    }
+
     // MARK: - Connection Test (Settings)
 
     func testConnection(baseURL: String, token: String) async -> Result<String, Error> {
-        guard let url = Self.buildEndpointURL(
-            baseURL: baseURL,
-            token: token,
-            apiPath: "/search/anime",
-            queryItems: [URLQueryItem(name: "keyword", value: "葬送的芙莉莲")]
-        ) else {
-            return .failure(DanDanPlayError.invalidURL)
+        let mode = Self.resolveServerMode(baseURL: baseURL, token: token)
+        let request: URLRequest
+        let isOfficial: Bool
+
+        switch mode {
+        case .official:
+            guard let endpoint = Self.buildOfficialEndpointURL(
+                apiPath: "/search/anime",
+                queryItems: [URLQueryItem(name: "keyword", value: "葬送的芙莉莲")]
+            ) else {
+                return .failure(DanDanPlayError.invalidURL)
+            }
+            request = makeOfficialJSONRequest(url: endpoint.url, signPath: endpoint.signPath, timeout: 30)
+            isOfficial = true
+
+        case .custom(let customBaseURL, let customToken):
+            guard let url = Self.buildEndpointURL(
+                baseURL: customBaseURL,
+                token: customToken,
+                apiPath: "/search/anime",
+                queryItems: [URLQueryItem(name: "keyword", value: "葬送的芙莉莲")]
+            ) else {
+                return .failure(DanDanPlayError.invalidURL)
+            }
+            request = makeJSONRequest(url: url, timeout: 30)
+            isOfficial = false
         }
 
         do {
-            let request = makeJSONRequest(url: url, timeout: 30)
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(DanDanPlayError.invalidResponse(statusCode: nil))
@@ -148,13 +232,14 @@ final class DanDanPlayAPI {
             if decoded.success == false, let msg = decoded.errorMessage, !msg.isEmpty {
                 return .failure(DanDanPlayError.apiError(msg))
             }
-            return .success("连接成功（示例搜索命中 \(decoded.animes.count) 条结果）")
+            let prefix = isOfficial ? "官方弹幕服务连接成功" : "连接成功"
+            return .success("\(prefix)（示例搜索命中 \(decoded.animes.count) 条结果）")
         } catch {
             return .failure(error)
         }
     }
 
-    // MARK: - Bangumi / Episode Resolution via danmu_api
+    // MARK: - Bangumi / Episode Resolution
 
     func getBangumiDetails(bgmId: Int, targetSort: Double?) async throws -> DanDanPlayBangumi {
         try await getBangumiDetails(
@@ -171,7 +256,6 @@ final class DanDanPlayAPI {
         targetSorts: [Double] = [],
         targetAirDate: String? = nil
     ) async throws -> DanDanPlayBangumi {
-        let config = try currentServerConfig()
         let cache = DanDanPlayCacheManager.shared
         let sortStrings = targetSorts.map { String(Int($0)) }
 
@@ -191,7 +275,68 @@ final class DanDanPlayAPI {
             throw DanDanPlayError.apiError("弹幕检索冷却中，请稍后再试")
         }
 
-        // 3. Resolve anime title (use caller's sessionTitle or fetch from Bangumi)
+        switch Self.resolveServerMode() {
+        case .official:
+            return try await fetchOfficialBangumiDetails(bgmId: bgmId, cache: cache)
+        case .custom(let baseURL, let token):
+            return try await fetchCustomBangumiDetails(
+                bgmId: bgmId,
+                animeTitle: animeTitle,
+                sortStrings: sortStrings,
+                targetAirDate: targetAirDate,
+                config: (baseURL, token),
+                cache: cache
+            )
+        }
+    }
+
+    private func fetchOfficialBangumiDetails(
+        bgmId: Int,
+        cache: DanDanPlayCacheManager
+    ) async throws -> DanDanPlayBangumi {
+        guard let endpoint = Self.buildOfficialEndpointURL(apiPath: "/bangumi/bgmtv/\(bgmId)") else {
+            throw DanDanPlayError.invalidURL
+        }
+        let request = makeOfficialJSONRequest(url: endpoint.url, signPath: endpoint.signPath)
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                cache.recordBangumiFetchTime(bgmId: bgmId)
+                throw DanDanPlayError.invalidResponse(statusCode: nil)
+            }
+            guard (200...299).contains(httpResponse.statusCode) else {
+                cache.recordBangumiFetchTime(bgmId: bgmId)
+                throw DanDanPlayError.invalidResponse(statusCode: httpResponse.statusCode)
+            }
+
+            let result = try JSONDecoder().decode(DanDanPlayBangumiDetailsResponse.self, from: data)
+            if let errorMessage = result.errorMessage, result.success == false {
+                cache.recordBangumiFetchTime(bgmId: bgmId)
+                throw DanDanPlayError.apiError(errorMessage)
+            }
+            guard let bangumi = result.bangumi else {
+                cache.recordBangumiFetchTime(bgmId: bgmId)
+                throw DanDanPlayError.invalidResponse(statusCode: httpResponse.statusCode)
+            }
+
+            cache.saveBangumi(bangumi, bgmId: bgmId)
+            return bangumi
+        } catch {
+            cache.recordBangumiFetchTime(bgmId: bgmId)
+            throw error
+        }
+    }
+
+    private func fetchCustomBangumiDetails(
+        bgmId: Int,
+        animeTitle: String?,
+        sortStrings: [String],
+        targetAirDate: String?,
+        config: (baseURL: String, token: String),
+        cache: DanDanPlayCacheManager
+    ) async throws -> DanDanPlayBangumi {
+        // Resolve anime title (use caller's sessionTitle or fetch from Bangumi)
         var queryTitle = animeTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if queryTitle.isEmpty {
             if let subject = try? await BangumiRepository().getSubject(subjectID: bgmId) {
@@ -258,7 +403,7 @@ final class DanDanPlayAPI {
         }
     }
 
-    // MARK: - Fetch Comments via danmu_api
+    // MARK: - Fetch Comments
 
     func getComments(episodeId: Int, airDateString: String? = nil) async throws -> [DanDanPlayComment] {
         let cache = DanDanPlayCacheManager.shared
@@ -266,22 +411,37 @@ final class DanDanPlayAPI {
             return cachedComments
         }
 
-        let config = try currentServerConfig()
-        guard let url = Self.buildEndpointURL(
-            baseURL: config.baseURL,
-            token: config.token,
-            apiPath: "/comment/\(episodeId)",
-            queryItems: [
-                URLQueryItem(name: "format", value: "json"),
-                URLQueryItem(name: "withRelated", value: "true"),
-                URLQueryItem(name: "chConvert", value: "1")
-            ]
-        ) else {
-            throw DanDanPlayError.invalidURL
+        let request: URLRequest
+        switch Self.resolveServerMode() {
+        case .official:
+            guard let endpoint = Self.buildOfficialEndpointURL(
+                apiPath: "/comment/\(episodeId)",
+                queryItems: [
+                    URLQueryItem(name: "withRelated", value: "true"),
+                    URLQueryItem(name: "chConvert", value: "1")
+                ]
+            ) else {
+                throw DanDanPlayError.invalidURL
+            }
+            request = makeOfficialJSONRequest(url: endpoint.url, signPath: endpoint.signPath, timeout: 45)
+
+        case .custom(let baseURL, let token):
+            guard let url = Self.buildEndpointURL(
+                baseURL: baseURL,
+                token: token,
+                apiPath: "/comment/\(episodeId)",
+                queryItems: [
+                    URLQueryItem(name: "format", value: "json"),
+                    URLQueryItem(name: "withRelated", value: "true"),
+                    URLQueryItem(name: "chConvert", value: "1")
+                ]
+            ) else {
+                throw DanDanPlayError.invalidURL
+            }
+            // Cold comment scraping in danmu_api can take 30-50s across upstream sources
+            request = makeJSONRequest(url: url, timeout: 60)
         }
 
-        // Cold comment scraping in danmu_api can take 30-50s across upstream sources
-        let request = makeJSONRequest(url: url, timeout: 60)
         let (data, response) = try await URLSession.shared.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -456,7 +616,6 @@ final class DanDanPlayAPI {
         rawTitle
             .replacingOccurrences(of: #"\s*from\s+\S+\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: #"\s*【[^】]*】\s*$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\s*\((?:19|20)\d{2}|未知\)\s*$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s*\(((?:19|20)\d{2}|未知)\)\s*$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
