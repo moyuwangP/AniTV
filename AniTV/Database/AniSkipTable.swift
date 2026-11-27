@@ -16,8 +16,31 @@ struct CachedAniSkipEntry: Equatable, Sendable {
     let opEnd: Double?
     let edStart: Double?
     let edEnd: Double?
+    let remoteEpisodeLength: Double?
     let found: Bool
     let fetchedAt: TimeInterval
+
+    init(
+        subjectID: Int,
+        episodeNumber: Int,
+        opStart: Double?,
+        opEnd: Double?,
+        edStart: Double?,
+        edEnd: Double?,
+        remoteEpisodeLength: Double? = nil,
+        found: Bool,
+        fetchedAt: TimeInterval
+    ) {
+        self.subjectID = subjectID
+        self.episodeNumber = episodeNumber
+        self.opStart = opStart
+        self.opEnd = opEnd
+        self.edStart = edStart
+        self.edEnd = edEnd
+        self.remoteEpisodeLength = remoteEpisodeLength
+        self.found = found
+        self.fetchedAt = fetchedAt
+    }
 }
 
 struct SubjectSkipPreference: Equatable, Sendable {
@@ -76,6 +99,13 @@ extension AniTVDatabase {
                 """
             )
             .execute(db)
+        }
+
+        migrator.registerMigration("Add remote_episode_length to aniskip_episode_cache") { db in
+            try db.execute(sql: """
+                ALTER TABLE "aniskip_episode_cache"
+                ADD COLUMN "remote_episode_length" REAL
+                """)
         }
     }
 
@@ -137,6 +167,7 @@ extension AniTVDatabase {
                   "op_end",
                   "ed_start",
                   "ed_end",
+                  "remote_episode_length",
                   "found",
                   "fetched_at"
                 FROM "aniskip_episode_cache"
@@ -157,6 +188,7 @@ extension AniTVDatabase {
                 opEnd: row["op_end"],
                 edStart: row["ed_start"],
                 edEnd: row["ed_end"],
+                remoteEpisodeLength: row["remote_episode_length"],
                 found: foundInt != 0,
                 fetchedAt: TimeInterval(fetchedAtInt)
             )
@@ -177,14 +209,16 @@ extension AniTVDatabase {
                   "op_end",
                   "ed_start",
                   "ed_end",
+                  "remote_episode_length",
                   "found",
                   "fetched_at"
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT("subject_id", "episode_number") DO UPDATE SET
                   "op_start" = excluded."op_start",
                   "op_end" = excluded."op_end",
                   "ed_start" = excluded."ed_start",
                   "ed_end" = excluded."ed_end",
+                  "remote_episode_length" = excluded."remote_episode_length",
                   "found" = excluded."found",
                   "fetched_at" = excluded."fetched_at"
                 """,
@@ -195,6 +229,7 @@ extension AniTVDatabase {
                     entry.opEnd,
                     entry.edStart,
                     entry.edEnd,
+                    entry.remoteEpisodeLength,
                     entry.found ? 1 : 0,
                     Int(entry.fetchedAt)
                 ]

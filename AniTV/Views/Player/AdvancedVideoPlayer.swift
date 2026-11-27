@@ -73,6 +73,67 @@ final class AniTVPlayerViewController: AVPlayerViewController {
     }
 }
 
+fileprivate final class UpNextInfoPanelViewController: UIViewController {
+    static let panelSize = CGSize(width: 1920, height: 270)
+
+    private let hostingController: UIHostingController<AniTVCustomDropdownView>
+
+    init(rootView: AniTVCustomDropdownView) {
+        self.hostingController = UIHostingController(rootView: rootView)
+        super.init(nibName: nil, bundle: nil)
+        title = String(localized: .nextUp)
+        super.preferredContentSize = Self.panelSize
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var preferredContentSize: CGSize {
+        get { Self.panelSize }
+        set { super.preferredContentSize = Self.panelSize }
+    }
+
+    override var preferredFocusEnvironments: [UIFocusEnvironment] {
+        [hostingController.view]
+    }
+
+    override func preferredContentSizeDidChange(forChildContentContainer container: UIContentContainer) {
+        // Keep the info tab height locked so AVInfoPanelViewController never oscillates across Up/Down transitions.
+        super.preferredContentSize = Self.panelSize
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        addChild(hostingController)
+        hostingController.sizingOptions = []
+        hostingController.safeAreaRegions = []
+        hostingController.view.translatesAutoresizingMaskIntoConstraints = false
+        hostingController.view.backgroundColor = .clear
+        view.addSubview(hostingController.view)
+
+        let heightConstraint = view.heightAnchor.constraint(equalToConstant: Self.panelSize.height)
+        heightConstraint.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            heightConstraint,
+            hostingController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            hostingController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            hostingController.view.topAnchor.constraint(equalTo: view.topAnchor),
+            hostingController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        hostingController.didMove(toParent: self)
+    }
+
+    func update(rootView: AniTVCustomDropdownView) {
+        hostingController.rootView = rootView
+    }
+}
+
 struct VideoSource {
     let sourceName: String
     let resources: [VideoResource]
@@ -110,30 +171,38 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
     var danmuManager: DanmuViewManager?
     var isDanmakuAvailable: Bool = true
     var activeSkipAction: PlayerSkipContextualAction? = nil
-    var skipOPEDMode: SkipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
-    var skipPlanSourceDescription: String = "默认兜底模式"
-    var hasCustomSkipPreference: Bool = false
-    var fallbackOPSkipSeconds: Int = AniTVDatabase.defaultFallbackOPSkipSeconds
+    @Binding var isDebugOverlayPresented: Bool
     var onExitRequest: (() -> Void)? = nil
     var onSelectEpisode: ((BgmEpisodeInfo) -> Void)? = nil
     var onDanmakuToggled: ((Bool) -> Void)? = nil
     var onDanmakuDisplayAreaChanged: ((CGFloat) -> Void)? = nil
     var onPerformSkipAction: ((PlayerSkipContextualAction) -> Void)? = nil
-    var onChangeSkipMode: ((SkipOPEDMode) -> Void)? = nil
-    var onManualFallbackSkipOP: (() -> Void)? = nil
-    var onRememberCurrentAsOPEnd: (() -> Void)? = nil
-    var onClearCustomSkipPreference: (() -> Void)? = nil
     
     // 选中的线路回调（如果需要通知外部去切换 m3u8）
     var onSourceSelected: ((Int, Int, VideoResource) -> Void)?
     
     final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        struct DetailsPanelSignature: Equatable {
+            let title: String
+            let episodeIDs: [Int]
+            let currentEpisodeID: Int
+        }
+
+        struct TransportBarMenuSignature: Equatable {
+            let isDanmakuEnabled: Bool
+            let isDanmakuAvailable: Bool
+            let selectedDisplayAreaMilli: Int
+            let isDebugOverlayPresented: Bool
+        }
+
         let sourcePanelModel = SourceSwitchPanelModel()
-        var detailsHostingController: UIHostingController<AniTVCustomDropdownView>?
+        fileprivate var detailsPanelController: UpNextInfoPanelViewController?
+        var lastDetailsPanelSignature: DetailsPanelSignature?
         weak var currentDanmuManager: DanmuViewManager?
         var isDanmakuEnabled: Bool = AniTVDatabase.resolvedInitialDanmakuEnabled()
         var selectedDisplayArea: CGFloat = AniTVDatabase.resolvedInitialDanmakuDisplayArea()
         var lastAppliedContextualAction: PlayerSkipContextualAction?
+        var lastAppliedTransportBarSignature: TransportBarMenuSignature?
         var onPerformSkipAction: ((PlayerSkipContextualAction) -> Void)?
         weak var controller: AVPlayerViewController?
 
@@ -200,7 +269,12 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             guard !isSourcePanelPresented else { return }
             isSourcePanelPresented = true
         }
-        let detailsHostingController = UIHostingController(
+        let detailsSignature = Coordinator.DetailsPanelSignature(
+            title: title,
+            episodeIDs: episodes.map(\.id),
+            currentEpisodeID: currentEpisode.id
+        )
+        let detailsPanelController = UpNextInfoPanelViewController(
             rootView: AniTVCustomDropdownView(
                 title: title,
                 episodes: episodes,
@@ -208,13 +282,11 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
                 onSelectEpisode: onSelectEpisode
             )
         )
-        detailsHostingController.view.backgroundColor = .clear
-        detailsHostingController.title = String(localized: .nextUp)
-        detailsHostingController.preferredContentSize = CGSize(width: 1920, height: 270)
-        context.coordinator.detailsHostingController = detailsHostingController
+        context.coordinator.detailsPanelController = detailsPanelController
+        context.coordinator.lastDetailsPanelSignature = detailsSignature
 
         context.coordinator.sourcePanelModel.update(sources: availableSources, onSourceSelected: onSourceSelected)
-        controller.customInfoViewControllers = [detailsHostingController]
+        controller.customInfoViewControllers = [detailsPanelController]
         
         let startOverAction = UIAction(
                 title: "从头开始", // 或者 "从头播放"
@@ -238,7 +310,7 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         controller.infoViewActions = [startOverAction, favoriteAction]
         context.coordinator.onPerformSkipAction = onPerformSkipAction
         applyContextualSkipAction(to: controller, context: context)
-        controller.transportBarCustomMenuItems = buildTransportBarMenuItems(uiViewController: controller, context: context)
+        applyTransportBarMenuItemsIfNeeded(to: controller, context: context, force: true)
         return controller
     }
     
@@ -259,22 +331,51 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             }
             setupDanmuManagerIfNeeded(controller: controller, context: context)
         }
-        context.coordinator.detailsHostingController?.rootView = AniTVCustomDropdownView(
+        let detailsSignature = Coordinator.DetailsPanelSignature(
             title: title,
-            episodes: episodes,
-            currentEpisode: currentEpisode,
-            onSelectEpisode: onSelectEpisode
+            episodeIDs: episodes.map(\.id),
+            currentEpisodeID: currentEpisode.id
         )
+        if context.coordinator.lastDetailsPanelSignature != detailsSignature {
+            context.coordinator.lastDetailsPanelSignature = detailsSignature
+            context.coordinator.detailsPanelController?.update(
+                rootView: AniTVCustomDropdownView(
+                    title: title,
+                    episodes: episodes,
+                    currentEpisode: currentEpisode,
+                    onSelectEpisode: onSelectEpisode
+                )
+            )
+        }
         context.coordinator.sourcePanelModel.update(sources: availableSources, onSourceSelected: onSourceSelected)
         applyContextualSkipAction(to: uiViewController, context: context)
-        uiViewController.transportBarCustomMenuItems = buildTransportBarMenuItems(uiViewController: uiViewController, context: context)
+        applyTransportBarMenuItemsIfNeeded(to: uiViewController, context: context)
+    }
+
+    private func applyTransportBarMenuItemsIfNeeded(
+        to uiViewController: AVPlayerViewController,
+        context: Context,
+        force: Bool = false
+    ) {
+        let signature = Coordinator.TransportBarMenuSignature(
+            isDanmakuEnabled: context.coordinator.isDanmakuEnabled,
+            isDanmakuAvailable: isDanmakuAvailable,
+            selectedDisplayAreaMilli: Int((context.coordinator.selectedDisplayArea * 1000).rounded()),
+            isDebugOverlayPresented: isDebugOverlayPresented
+        )
+        guard force || context.coordinator.lastAppliedTransportBarSignature != signature else { return }
+        context.coordinator.lastAppliedTransportBarSignature = signature
+        uiViewController.transportBarCustomMenuItems = buildTransportBarMenuItems(
+            uiViewController: uiViewController,
+            context: context
+        )
     }
 
     private func buildTransportBarMenuItems(uiViewController: AVPlayerViewController, context: Context) -> [UIMenuElement] {
         [
             getSourcePanelAction(),
-            getSkipMenu(),
-            getDanmakuMenu(uiViewController: uiViewController, context: context)
+            getDanmakuMenu(uiViewController: uiViewController, context: context),
+            getDebugInfoAction()
         ]
     }
 
@@ -286,7 +387,7 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         if let action = effectiveAction {
             let uiAction = UIAction(
                 title: action.title,
-                image: UIImage(systemName: action.systemImage)
+                image: nil
             ) { [weak coordinator = context.coordinator] _ in
                 coordinator?.onPerformSkipAction?(action)
             }
@@ -294,63 +395,6 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
         } else {
             controller.contextualActions = []
         }
-    }
-
-    private func getSkipMenu() -> UIMenu {
-        let modeActions = SkipOPEDMode.allCases.map { mode in
-            UIAction(
-                title: mode.displayTitle,
-                state: mode == skipOPEDMode ? .on : .off
-            ) { _ in
-                onChangeSkipMode?(mode)
-            }
-        }
-
-        let modeSubmenu = UIMenu(
-            title: "模式 · \(skipPlanSourceDescription)",
-            options: [.displayInline, .singleSelection],
-            children: modeActions
-        )
-
-        var quickActions: [UIMenuElement] = [
-            UIAction(
-                title: "跳过片头 (+\(fallbackOPSkipSeconds)秒)",
-                image: UIImage(systemName: "goforward")
-            ) { _ in
-                onManualFallbackSkipOP?()
-            },
-            UIAction(
-                title: "记住当前位置为片头结束",
-                image: UIImage(systemName: "bookmark.fill")
-            ) { _ in
-                onRememberCurrentAsOPEnd?()
-            }
-        ]
-
-        if hasCustomSkipPreference {
-            quickActions.append(
-                UIAction(
-                    title: "清除本番片头记忆",
-                    image: UIImage(systemName: "trash"),
-                    attributes: [.destructive]
-                ) { _ in
-                    onClearCustomSkipPreference?()
-                }
-            )
-        }
-
-        let actionsSubmenu = UIMenu(
-            title: "快捷操作",
-            options: [.displayInline],
-            children: quickActions
-        )
-
-        let iconName = skipOPEDMode == .off ? "forward.end" : "forward.end.fill"
-        return UIMenu(
-            title: "跳过 OP/ED",
-            image: UIImage(systemName: iconName),
-            children: [modeSubmenu, actionsSubmenu]
-        )
     }
 
     private func getDanmakuMenu(uiViewController: AVPlayerViewController, context: Context) -> UIMenu {
@@ -367,9 +411,10 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             let newEnabled = context.coordinator.isDanmakuEnabled
             (context.coordinator.currentDanmuManager ?? danmuManager)?.isEnabled = newEnabled
             onDanmakuToggled?(newEnabled)
-            uiViewController.transportBarCustomMenuItems = buildTransportBarMenuItems(
-                uiViewController: uiViewController,
-                context: context
+            applyTransportBarMenuItemsIfNeeded(
+                to: uiViewController,
+                context: context,
+                force: true
             )
         }
         
@@ -391,9 +436,10 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
                 context.coordinator.selectedDisplayArea = item.area
                 (context.coordinator.currentDanmuManager ?? danmuManager)?.displayArea = item.area
                 onDanmakuDisplayAreaChanged?(item.area)
-                uiViewController.transportBarCustomMenuItems = buildTransportBarMenuItems(
-                    uiViewController: uiViewController,
-                    context: context
+                applyTransportBarMenuItemsIfNeeded(
+                    to: uiViewController,
+                    context: context,
+                    force: true
                 )
             }
         }
@@ -419,6 +465,16 @@ struct AdvancedVideoPlayer: UIViewControllerRepresentable {
             image: UIImage(systemName: "list.bullet.rectangle")
         ) { _ in
             isSourcePanelPresented.toggle()
+        }
+    }
+
+    private func getDebugInfoAction() -> UIAction {
+        UIAction(
+            title: "Debug",
+            image: UIImage(systemName: "apple.terminal"),
+            state: isDebugOverlayPresented ? .on : .off
+        ) { _ in
+            isDebugOverlayPresented.toggle()
         }
     }
 }

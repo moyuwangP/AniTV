@@ -46,12 +46,17 @@ struct SettingsView: View {
     @State private var completionThreshold: Double = 0.9
     @State private var isAutoPlayNext: Bool = true
     @State private var skipOPEDMode: SkipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
-    @State private var fallbackOPSkipSeconds: Int = AniTVDatabase.defaultFallbackOPSkipSeconds
+    @State private var skipOPEDEndOffset: SkipOPEDEndOffset = AniTVDatabase.defaultSkipOPEDEndOffset
     @State private var isRememberDanmakuState: Bool = true
     @State private var danmakuDisplayArea: Double = AniTVDatabase.defaultDanmakuDisplayArea
+    @State private var danmakuServerProvider: DanmakuServerProvider = AniTVDatabase.defaultDanmakuServerProvider
     @State private var danmuApiBaseURL: String = AniTVDatabase.defaultDanmuApiBaseURL
     @State private var danmuApiToken: String = AniTVDatabase.defaultDanmuApiToken
-    @State private var showingDanmuApiSettingsSheet: Bool = false
+    @State private var isConfiguringDanmakuServer: Bool = false
+    @State private var draftDanmuApiBaseURL: String = ""
+    @State private var draftDanmuApiToken: String = ""
+    @State private var danmuApiStatusMessage: String? = nil
+    @State private var isTestingDanmuApi: Bool = false
     @State private var isHlsAdFilterEnabled: Bool = LocalHlsPlaybackPreparer.isEnabled
     @State private var subscriptionURLString: String = MediaSourceConfigLoader.defaultSubscriptionURL.absoluteString
     @State private var nsfwDisplayMode: NSFWDisplayMode = .off
@@ -80,6 +85,9 @@ struct SettingsView: View {
     }
 
     private var currentTitle: String {
+        if isConfiguringDanmakuServer {
+            return "弹幕服务"
+        }
         if isManagingLocalSources {
             return "本地媒体源"
         }
@@ -141,6 +149,11 @@ struct SettingsView: View {
         .onExitCommand {
             if editingOrderSourceName != nil {
                 commitMediaSourceOrderEditing()
+            } else if isConfiguringDanmakuServer {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isConfiguringDanmakuServer = false
+                }
+                focusedSubpageItem = "danmaku_api_config"
             } else if isManagingLocalSources {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     isManagingLocalSources = false
@@ -161,6 +174,7 @@ struct SettingsView: View {
         }
         .onChange(of: selectedSubpage) { _, newSubpage in
             editingOrderSourceName = nil
+            isConfiguringDanmakuServer = false
             isManagingLocalSources = false
             if let newSubpage {
                 focusedMainMenuSubpage = nil
@@ -186,27 +200,6 @@ struct SettingsView: View {
             } onCancel: {
                 showingAddLocalSourceSheet = false
             }
-        }
-        .sheet(isPresented: $showingDanmuApiSettingsSheet) {
-            DanmuAPISettingsSheet(
-                initialBaseURL: danmuApiBaseURL,
-                initialToken: danmuApiToken,
-                onSave: { newBaseURL, newToken in
-                    Task {
-                        let changed = newBaseURL != danmuApiBaseURL || newToken != danmuApiToken
-                        try? await AniTVDatabase.setDanmuApiBaseURL(newBaseURL, in: database)
-                        try? await AniTVDatabase.setDanmuApiToken(newToken, in: database)
-                        if changed {
-                            DanDanPlayCacheManager.shared.clearAllCache()
-                        }
-                        await loadSettings()
-                        showingDanmuApiSettingsSheet = false
-                    }
-                },
-                onCancel: {
-                    showingDanmuApiSettingsSheet = false
-                }
-            )
         }
         .confirmationDialog(
             selectedLocalSourceForAction?.name ?? "本地媒体源",
@@ -387,6 +380,14 @@ struct SettingsView: View {
         if let editingOrderSourceName {
             return "按遥控器上下键调整「\(editingOrderSourceName)」的顺序，按确认键或返回键保存"
         }
+        if isConfiguringDanmakuServer {
+            if let danmuApiStatusMessage {
+                return danmuApiStatusMessage
+            }
+            return danmakuServerProvider == .dandanplay
+                ? "使用官方弹弹 play API 与签名鉴权，无需额外配置服务器地址"
+                : "填写自建弹幕服务地址（如 huangxd-/danmu_api），可先测试连接再保存"
+        }
         if isManagingLocalSources {
             return localSourceStatusMessage ?? "支持连接局域网 WebDAV（如 Alist / NAS）、Emby 与 Jellyfin，播放时直连局域网文件"
         }
@@ -397,15 +398,15 @@ struct SettingsView: View {
             case "player_ad_filter":
                 return "自动识别并跳过 m3u8 视频源中插入的切片广告"
             case "player_skip_oped":
-                return "优先匹配 AniSkip 精准 OP/ED 区间；未命中时使用兜底跳过提示（兜底不会盲目自动跳过）"
-            case "player_fallback_op_seconds":
-                return "当 AniSkip 未收录当前集片头时，兜底「跳过片头」按钮单次快进的秒数"
+                return "匹配 AniSkip 精准 OP/ED 区间，自动跳过后提供 10 秒回退按钮；未命中时不触发跳过"
+            case "player_skip_oped_end_offset":
+                return "设置跳过 OP/ED 时的目标落点，默认提前 3 秒可避免因区间误差切掉正片开头"
             case "danmaku_remember_state":
                 return "开启后，播放器将记住弹幕开关状态并在下次播放时恢复"
             case "danmaku_display_area":
                 return "设置弹幕在屏幕中的最大显示区域，在播放器内调整也会自动保存"
             case "danmaku_api_config":
-                return "使用开源弹幕服务 huangxd-/danmu_api 获取多平台弹幕，无需弹弹 play 商业密钥"
+                return "选择使用官方弹弹 play 弹幕或自建第三方弹幕服务器"
             case "datasource_local_sources":
                 return "添加局域网 WebDAV / Emby / Jellyfin 媒体服务器，播放时直接匹配并直连播放"
             case "datasource_subscription":
@@ -709,170 +710,309 @@ struct SettingsView: View {
     }
 
     // Subpage: Player & Danmaku
+    @ViewBuilder
     private var playerAndDanmakuSettingsOptions: some View {
+        if isConfiguringDanmakuServer {
+            danmakuServerSettingsOptions
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                Text("播放器")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.6))
+
+                SettingsRowButton {
+                    cycleCompletionThreshold()
+                } label: {
+                    HStack {
+                        Text("自动标记为看过")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text("\(Int(completionThreshold * 100))%")
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "player_threshold")
+
+                SettingsRowButton {
+                    isAutoPlayNext.toggle()
+                    Task {
+                        try? await AniTVDatabase.setAutoPlayNextEnabled(isAutoPlayNext, in: database)
+                    }
+                } label: {
+                    HStack {
+                        Text("自动连播")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(isAutoPlayNext ? "是" : "否")
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "player_autoplay")
+
+                SettingsRowButton {
+                    isHlsAdFilterEnabled.toggle()
+                    LocalHlsPlaybackPreparer.isEnabled = isHlsAdFilterEnabled
+                } label: {
+                    HStack {
+                        Text("过滤切片广告 (实验性)")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(isHlsAdFilterEnabled ? "是" : "否")
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "player_ad_filter")
+
+                SettingsRowButton {
+                    cycleSkipOPEDMode()
+                } label: {
+                    HStack {
+                        Text("跳过片头片尾")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(skipOPEDMode.displayTitle)
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "player_skip_oped")
+
+                SettingsRowButton {
+                    cycleSkipOPEDEndOffset()
+                } label: {
+                    HStack {
+                        Text("跳过落点")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(skipOPEDEndOffset.displayTitle)
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "player_skip_oped_end_offset")
+
+                Text("弹幕")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .padding(.top, 10)
+
+                SettingsRowButton {
+                    isRememberDanmakuState.toggle()
+                    Task {
+                        try? await AniTVDatabase.setRememberDanmakuStateEnabled(isRememberDanmakuState, in: database)
+                    }
+                } label: {
+                    HStack {
+                        Text("记住弹幕开关状态")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(isRememberDanmakuState ? "是" : "否")
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "danmaku_remember_state")
+
+                SettingsRowButton {
+                    cycleDanmakuDisplayArea()
+                } label: {
+                    HStack {
+                        Text("默认弹幕区域")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Text(danmakuDisplayAreaLabel)
+                            .font(.headline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "danmaku_display_area")
+
+                SettingsRowButton {
+                    draftDanmuApiBaseURL = danmuApiBaseURL
+                    draftDanmuApiToken = danmuApiToken
+                    danmuApiStatusMessage = nil
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        isConfiguringDanmakuServer = true
+                    }
+                    focusedSubpageItem = "danmaku_server_provider"
+                } label: {
+                    HStack {
+                        Text("弹幕服务")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        HStack(spacing: 10) {
+                            Text(danmuApiSummaryLabel)
+                                .font(.headline.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .focused($focusedSubpageItem, equals: "danmaku_api_config")
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            }
+        }
+    }
+
+    private var danmakuServerSettingsOptions: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
-            Text("播放器")
-                .font(.body)
-                .foregroundStyle(.white.opacity(0.6))
+                Menu {
+                    Picker("弹幕源", selection: Binding(
+                        get: { danmakuServerProvider },
+                        set: { newProvider in
+                            guard newProvider != danmakuServerProvider else { return }
+                            danmakuServerProvider = newProvider
+                            if newProvider == .dandanplay {
+                                Task {
+                                    try? await AniTVDatabase.setDanmakuServerProvider(.dandanplay, in: database)
+                                    DanDanPlayCacheManager.shared.clearAllCache()
+                                    danmuApiStatusMessage = "已切换为官方弹弹 play"
+                                }
+                            } else {
+                                danmuApiStatusMessage = nil
+                            }
+                        }
+                    )) {
+                        ForEach(DanmakuServerProvider.allCases) { provider in
+                            Text(provider.displayTitle).tag(provider)
+                        }
+                    }
+                } label: {
+                    SettingsRowContent {
+                        HStack {
+                            Text("弹幕源")
+                                .font(.headline.weight(.medium))
 
-            SettingsRowButton {
-                cycleCompletionThreshold()
-            } label: {
-                HStack {
-                    Text("自动标记为看过")
-                        .font(.headline.weight(.medium))
+                            Spacer()
 
-                    Spacer()
-
-                    Text("\(Int(completionThreshold * 100))%")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "player_threshold")
-
-            SettingsRowButton {
-                isAutoPlayNext.toggle()
-                Task {
-                    try? await AniTVDatabase.setAutoPlayNextEnabled(isAutoPlayNext, in: database)
-                }
-            } label: {
-                HStack {
-                    Text("自动连播")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text(isAutoPlayNext ? "是" : "否")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "player_autoplay")
-
-            SettingsRowButton {
-                isHlsAdFilterEnabled.toggle()
-                LocalHlsPlaybackPreparer.isEnabled = isHlsAdFilterEnabled
-            } label: {
-                HStack {
-                    Text("过滤切片广告 (实验性)")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text(isHlsAdFilterEnabled ? "是" : "否")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "player_ad_filter")
-
-            SettingsRowButton {
-                cycleSkipOPEDMode()
-            } label: {
-                HStack {
-                    Text("跳过片头片尾")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text(skipOPEDMode.displayTitle)
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "player_skip_oped")
-
-            SettingsRowButton {
-                cycleFallbackOPSkipSeconds()
-            } label: {
-                HStack {
-                    Text("片头兜底跳过时长")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text("\(fallbackOPSkipSeconds) 秒")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "player_fallback_op_seconds")
-
-            Text("弹幕")
-                .font(.body)
-                .foregroundStyle(.white.opacity(0.6))
-                .padding(.top, 10)
-
-            SettingsRowButton {
-                isRememberDanmakuState.toggle()
-                Task {
-                    try? await AniTVDatabase.setRememberDanmakuStateEnabled(isRememberDanmakuState, in: database)
-                }
-            } label: {
-                HStack {
-                    Text("记住弹幕开关状态")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text(isRememberDanmakuState ? "是" : "否")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "danmaku_remember_state")
-
-            SettingsRowButton {
-                cycleDanmakuDisplayArea()
-            } label: {
-                HStack {
-                    Text("默认弹幕区域")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    Text(danmakuDisplayAreaLabel)
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
-            }
-            .focused($focusedSubpageItem, equals: "danmaku_display_area")
-
-            SettingsRowButton {
-                showingDanmuApiSettingsSheet = true
-            } label: {
-                HStack {
-                    Text("弹幕服务 (danmu_api)")
-                        .font(.headline.weight(.medium))
-
-                    Spacer()
-
-                    HStack(spacing: 10) {
-                        Text(danmuApiSummaryLabel)
-                            .font(.headline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 16, weight: .semibold))
+                            HStack(spacing: 10) {
+                                Text(danmakuServerProvider.displayTitle)
+                                    .font(.headline.weight(.semibold))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 16, weight: .semibold))
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
                     }
                 }
-                .padding(.horizontal, 28)
-                .frame(height: 76)
+                .buttonStyle(CleanButtonStyle())
+                .focused($focusedSubpageItem, equals: "danmaku_server_provider")
+
+                if danmakuServerProvider == .custom {
+                    Text("服务器地址")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .padding(.top, 8)
+
+                    TextField("例如：https://danmu.example.com", text: $draftDanmuApiBaseURL)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 28)
+                        .frame(height: 72)
+                        .background(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.white.opacity(0.14))
+                        )
+                        .focused($focusedSubpageItem, equals: "danmaku_server_url")
+
+                    Text("Access Token")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .padding(.top, 4)
+
+                    TextField("可选（若地址已包含 Token 请留空）", text: $draftDanmuApiToken)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 28)
+                        .frame(height: 72)
+                        .background(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.white.opacity(0.14))
+                        )
+                        .focused($focusedSubpageItem, equals: "danmaku_server_token")
+
+                    SettingsRowButton {
+                        testCustomDanmakuServerConnection()
+                    } label: {
+                        HStack {
+                            Text("测试连接")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            if isTestingDanmuApi {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "network")
+                                    .font(.system(size: 18, weight: .semibold))
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .disabled(
+                        draftDanmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingDanmuApi
+                    )
+                    .focused($focusedSubpageItem, equals: "danmaku_server_test")
+
+                    SettingsRowButton {
+                        saveCustomDanmakuServerConfig()
+                    } label: {
+                        HStack {
+                            Text("保存")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .disabled(draftDanmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .focused($focusedSubpageItem, equals: "danmaku_server_save")
+                }
             }
-            .focused($focusedSubpageItem, equals: "danmaku_api_config")
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
         }
     }
 
@@ -1007,8 +1147,8 @@ struct SettingsView: View {
                                             HStack(spacing: 8) {
                                                 Text("排序中")
                                                     .font(.callout.weight(.semibold))
-                                                Image(systemName: "arrow.up.arrow.down")
-                                                    .font(.system(size: 16, weight: .semibold))
+                                                Image(systemName: "chevron.up.chevron.down")
+                                                    .font(.system(size: 15, weight: .bold))
                                             }
                                         } else if index == 0 {
                                             Text("优先")
@@ -1019,7 +1159,21 @@ struct SettingsView: View {
                                     .padding(.horizontal, 28)
                                     .frame(height: 72)
                                 }
-                                .modifier(SourceOrderJiggleModifier(isJiggling: isAnyRowEditing, phase: index))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            isEditingThisRow ? Color.cyan : Color.clear,
+                                            lineWidth: 3
+                                        )
+                                )
+                                .scaleEffect(isEditingThisRow ? 1.03 : 1.0)
+                                .shadow(
+                                    color: isEditingThisRow ? Color.black.opacity(0.45) : .clear,
+                                    radius: isEditingThisRow ? 18 : 0,
+                                    y: isEditingThisRow ? 6 : 0
+                                )
+                                .opacity(isAnyRowEditing && !isEditingThisRow ? 0.42 : 1.0)
+                                .animation(.easeOut(duration: 0.16), value: isEditingThisRow)
                                 .focused($focusedSubpageItem, equals: focusID)
                                 .disabled(isAnyRowEditing && !isEditingThisRow)
                                 .contextMenu {
@@ -1124,8 +1278,11 @@ struct SettingsView: View {
     }
 
     private var danmuApiSummaryLabel: String {
+        guard danmakuServerProvider == .custom else {
+            return DanmakuServerProvider.dandanplay.displayTitle
+        }
         let trimmed = danmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "默认 (官方)" }
+        guard !trimmed.isEmpty else { return DanmakuServerProvider.custom.displayTitle }
         if let url = URL(string: trimmed.contains("://") ? trimmed : "http://\(trimmed)"),
            let host = url.host, !host.isEmpty {
             if let port = url.port {
@@ -1209,9 +1366,10 @@ struct SettingsView: View {
             completionThreshold = try await AniTVDatabase.playbackCompletionThreshold(in: database)
             isAutoPlayNext = try await AniTVDatabase.isAutoPlayNextEnabled(in: database)
             skipOPEDMode = try await AniTVDatabase.skipOPEDMode(in: database)
-            fallbackOPSkipSeconds = try await AniTVDatabase.fallbackOPSkipSeconds(in: database)
+            skipOPEDEndOffset = try await AniTVDatabase.skipOPEDEndOffset(in: database)
             isRememberDanmakuState = try await AniTVDatabase.isRememberDanmakuStateEnabled(in: database)
             danmakuDisplayArea = try await AniTVDatabase.danmakuDisplayArea(in: database)
+            danmakuServerProvider = try await AniTVDatabase.danmakuServerProvider(in: database)
             danmuApiBaseURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
             danmuApiToken = try await AniTVDatabase.danmuApiToken(in: database)
             await AniTVDatabase.syncDanmakuSettingsToUserDefaults(in: database)
@@ -1264,7 +1422,7 @@ struct SettingsView: View {
 
     private func moveMediaSourceToTop(_ sourceName: String, scrollProxy: ScrollViewProxy) {
         guard let currentIndex = orderedMediaSourceNames.firstIndex(of: sourceName) else { return }
-        withAnimation(.easeInOut(duration: 0.22)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
             let item = orderedMediaSourceNames.remove(at: currentIndex)
             orderedMediaSourceNames.insert(item, at: 0)
         }
@@ -1294,7 +1452,7 @@ struct SettingsView: View {
         guard let index = orderedMediaSourceNames.firstIndex(of: sourceName) else { return }
         let targetIndex = index + delta
         guard orderedMediaSourceNames.indices.contains(targetIndex) else { return }
-        withAnimation(.easeInOut(duration: 0.18)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
             orderedMediaSourceNames.swapAt(index, targetIndex)
         }
         let focusID = sourceOrderFocusID(for: sourceName)
@@ -1325,6 +1483,48 @@ struct SettingsView: View {
         }
     }
 
+    private func testCustomDanmakuServerConnection() {
+        let trimmedURL = draftDanmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = draftDanmuApiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty, !isTestingDanmuApi else { return }
+
+        isTestingDanmuApi = true
+        danmuApiStatusMessage = "正在测试自建弹幕服务器连接…"
+        Task {
+            let result = await DanDanPlayAPI.shared.testConnection(
+                provider: .custom,
+                baseURL: trimmedURL,
+                token: trimmedToken
+            )
+            switch result {
+            case .success(let message):
+                danmuApiStatusMessage = message
+            case .failure(let error):
+                danmuApiStatusMessage = "连接失败：\(error.localizedDescription)"
+            }
+            isTestingDanmuApi = false
+        }
+    }
+
+    private func saveCustomDanmakuServerConfig() {
+        let trimmedURL = draftDanmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = draftDanmuApiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return }
+
+        Task {
+            let currentSavedProvider = (try? await AniTVDatabase.danmakuServerProvider(in: database)) ?? .dandanplay
+            let changed = currentSavedProvider != .custom || trimmedURL != danmuApiBaseURL || trimmedToken != danmuApiToken
+            try? await AniTVDatabase.setDanmakuServerProvider(.custom, in: database)
+            try? await AniTVDatabase.setDanmuApiBaseURL(trimmedURL, in: database)
+            try? await AniTVDatabase.setDanmuApiToken(trimmedToken, in: database)
+            if changed {
+                DanDanPlayCacheManager.shared.clearAllCache()
+            }
+            await loadSettings()
+            danmuApiStatusMessage = "已保存自建弹幕服务器配置"
+        }
+    }
+
     private func cycleDanmakuDisplayArea() {
         let options = Self.danmakuAreaOptions
         if let idx = options.firstIndex(where: { abs($0.value - danmakuDisplayArea) < 0.01 }) {
@@ -1349,15 +1549,15 @@ struct SettingsView: View {
         }
     }
 
-    private func cycleFallbackOPSkipSeconds() {
-        let values = [60, 85, 90, 105, 120]
-        if let idx = values.firstIndex(of: fallbackOPSkipSeconds) {
-            fallbackOPSkipSeconds = values[(idx + 1) % values.count]
+    private func cycleSkipOPEDEndOffset() {
+        let offsets = SkipOPEDEndOffset.allCases
+        if let idx = offsets.firstIndex(of: skipOPEDEndOffset) {
+            skipOPEDEndOffset = offsets[(idx + 1) % offsets.count]
         } else {
-            fallbackOPSkipSeconds = AniTVDatabase.defaultFallbackOPSkipSeconds
+            skipOPEDEndOffset = AniTVDatabase.defaultSkipOPEDEndOffset
         }
         Task {
-            try? await AniTVDatabase.setFallbackOPSkipSeconds(fallbackOPSkipSeconds, in: database)
+            try? await AniTVDatabase.setSkipOPEDEndOffset(skipOPEDEndOffset, in: database)
         }
     }
 
@@ -1412,45 +1612,6 @@ struct SettingsRowContent<Content: View>: View {
             )
             .scaleEffect(isFocused ? 1.03 : 1.0)
             .animation(.easeInOut(duration: 0.15), value: isFocused)
-    }
-}
-
-private struct SourceOrderJiggleModifier: ViewModifier {
-    let isJiggling: Bool
-    let phase: Int
-    @State private var isTilted = false
-
-    private var tiltAngle: Double {
-        guard isJiggling else { return 0 }
-        let baseAngle = 1.15
-        let signed = phase.isMultiple(of: 2) ? baseAngle : -baseAngle
-        return isTilted ? signed : -signed
-    }
-
-    func body(content: Content) -> some View {
-        content
-            .rotationEffect(.degrees(tiltAngle))
-            .onAppear {
-                updateJiggle(active: isJiggling)
-            }
-            .onChange(of: isJiggling) { _, active in
-                updateJiggle(active: active)
-            }
-    }
-
-    private func updateJiggle(active: Bool) {
-        if active {
-            isTilted = false
-            DispatchQueue.main.async {
-                withAnimation(.easeInOut(duration: 0.13).repeatForever(autoreverses: true)) {
-                    isTilted = true
-                }
-            }
-        } else {
-            withAnimation(.easeOut(duration: 0.15)) {
-                isTilted = false
-            }
-        }
     }
 }
 
@@ -1551,127 +1712,6 @@ private struct AddLocalMediaSourceSheet: View {
                 }
             }
             .navigationTitle("添加本地媒体源")
-        }
-    }
-}
-
-private struct DanmuAPISettingsSheet: View {
-    let onSave: (String, String) -> Void
-    let onCancel: () -> Void
-
-    @State private var baseURL: String
-    @State private var token: String
-    @State private var testStatus: String? = nil
-    @State private var isTesting: Bool = false
-
-    init(
-        initialBaseURL: String,
-        initialToken: String,
-        onSave: @escaping (String, String) -> Void,
-        onCancel: @escaping () -> Void
-    ) {
-        self._baseURL = State(initialValue: initialBaseURL)
-        self._token = State(initialValue: initialToken)
-        self.onSave = onSave
-        self.onCancel = onCancel
-    }
-
-    private var isUsingOfficialAPI: Bool {
-        baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var resolvedPreviewURL: String {
-        if isUsingOfficialAPI {
-            return "\(DanDanPlayAPI.officialBaseURL)/api/v2/..."
-        }
-        return DanDanPlayAPI.buildEndpointURL(
-            baseURL: baseURL,
-            token: token,
-            apiPath: "/search/episodes"
-        )?.absoluteString ?? "请输入有效的 danmu_api 服务器地址"
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("服务器地址（留空则使用官方弹弹 play API）", text: $baseURL)
-                        .autocorrectionDisabled()
-                    TextField("访问 Token（仅自建 danmu_api 需要，官方模式留空）", text: $token)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("弹幕服务（留空默认官方 API，可配自建 danmu_api）")
-                } footer: {
-                    Text("不填写服务器地址时默认直连官方 api.dandanplay.net；填写自建 huangxd-/danmu_api 地址则切换为第三方服务，清空保存可切回官方模式。")
-                }
-
-                Section(isUsingOfficialAPI ? "当前模式：官方弹弹 play API" : "当前模式：自定义 danmu_api") {
-                    Text(resolvedPreviewURL)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                if let testStatus {
-                    Section("连接状态") {
-                        Text(testStatus)
-                    }
-                }
-
-                Section {
-                    Button {
-                        Task {
-                            isTesting = true
-                            testStatus = "正在测试连接…"
-                            let result = await DanDanPlayAPI.shared.testConnection(
-                                baseURL: baseURL,
-                                token: token
-                            )
-                            switch result {
-                            case .success(let message):
-                                testStatus = message
-                            case .failure(let error):
-                                testStatus = "连接失败：\(error.localizedDescription)"
-                            }
-                            isTesting = false
-                        }
-                    } label: {
-                        if isTesting {
-                            ProgressView()
-                        } else {
-                            Label(isUsingOfficialAPI ? "测试官方 API 连接" : "测试自定义服务连接", systemImage: "network")
-                        }
-                    }
-                    .disabled(isTesting)
-
-                    Button {
-                        DanDanPlayCacheManager.shared.clearAllCache()
-                        testStatus = "已清空本地弹幕缓存"
-                    } label: {
-                        Label("清空弹幕缓存", systemImage: "trash")
-                    }
-
-                    if !isUsingOfficialAPI || !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button {
-                            onSave("", "")
-                        } label: {
-                            Label("恢复默认（官方 API）", systemImage: "arrow.counterclockwise")
-                        }
-                    }
-
-                    Button {
-                        onSave(
-                            baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                            token.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
-                    } label: {
-                        Label("保存", systemImage: "checkmark.circle.fill")
-                    }
-
-                    Button("取消", role: .cancel, action: onCancel)
-                }
-            }
-            .navigationTitle("弹幕服务设置")
         }
     }
 }

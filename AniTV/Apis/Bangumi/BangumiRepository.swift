@@ -362,6 +362,101 @@ struct BangumiRepository {
         )
     }
 
+    struct RankingFilterPayload: Encodable, Sendable {
+        let type: [Int]
+        let metaTags: [String]?
+        let airDate: [String]?
+        let rank: [String]?
+        let nsfw: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case type
+            case metaTags = "meta_tags"
+            case airDate = "air_date"
+            case rank
+            case nsfw
+        }
+
+        nonisolated func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(type, forKey: .type)
+            try container.encodeIfPresent(metaTags, forKey: .metaTags)
+            try container.encodeIfPresent(airDate, forKey: .airDate)
+            try container.encodeIfPresent(rank, forKey: .rank)
+            try container.encode(nsfw, forKey: .nsfw)
+        }
+    }
+
+    struct RankingRequestPayload: Encodable, Sendable {
+        let keyword: String
+        let sort: String
+        let filter: RankingFilterPayload
+
+        enum CodingKeys: String, CodingKey {
+            case keyword
+            case sort
+            case filter
+        }
+
+        nonisolated func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(keyword, forKey: .keyword)
+            try container.encode(sort, forKey: .sort)
+            try container.encode(filter, forKey: .filter)
+        }
+    }
+
+    nonisolated static func makeSearchSubjectsRequest(
+        keyword: String,
+        sort: BangumiSearchSort = .match,
+        types: [Int] = [2],
+        tags: [String]? = nil,
+        airDates: [String]? = nil,
+        nsfw: Bool? = false
+    ) -> BangumiSearchSubjectsRequest {
+        let resolvedTags = (tags?.isEmpty == false) ? tags : nil
+        let resolvedAirDates = (airDates?.isEmpty == false) ? airDates : nil
+        // Bangumi indexes unranked subjects as rank = 0; exclude them when sorting by rank ascending.
+        let resolvedRank = sort == .rank ? [">0"] : nil
+        return BangumiSearchSubjectsRequest(
+            keyword: keyword,
+            sort: sort,
+            filter: BangumiSearchSubjectsFilter(
+                type: types.isEmpty ? nil : types,
+                tag: resolvedTags,
+                airDate: resolvedAirDates,
+                rank: resolvedRank,
+                nsfw: nsfw
+            )
+        )
+    }
+
+    nonisolated static func makeRankingSubjectsPayload(
+        sort: String = "rank",
+        metaTags: [String] = [],
+        airDateConditions: [String] = []
+    ) -> RankingRequestPayload {
+        let cleanMetaTags = metaTags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let cleanAirDates = airDateConditions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let resolvedRank = sort == "rank" ? [">0"] : nil
+
+        return RankingRequestPayload(
+            keyword: "",
+            sort: sort,
+            filter: RankingFilterPayload(
+                type: [2],
+                metaTags: cleanMetaTags.isEmpty ? nil : cleanMetaTags,
+                airDate: cleanAirDates.isEmpty ? nil : cleanAirDates,
+                rank: resolvedRank,
+                nsfw: false
+            )
+        )
+    }
+
     /// 搜索条目
     /// POST /v0/search/subjects
     func searchSubjects(
@@ -376,17 +471,13 @@ struct BangumiRepository {
     ) async throws -> BangumiSearchSubjectsResponseDTO {
         let resolvedLimit = max(1, min(limit, 20))
         let resolvedOffset = max(0, offset)
-        let resolvedTags = (tags?.isEmpty == false) ? tags : nil
-        let resolvedAirDates = (airDates?.isEmpty == false) ? airDates : nil
-        let payload = BangumiSearchSubjectsRequest(
+        let payload = Self.makeSearchSubjectsRequest(
             keyword: keyword,
             sort: sort,
-            filter: BangumiSearchSubjectsFilter(
-                type: types.isEmpty ? nil : types,
-                tag: resolvedTags,
-                airDate: resolvedAirDates,
-                nsfw: nsfw
-            )
+            types: types,
+            tags: tags,
+            airDates: airDates,
+            nsfw: nsfw
         )
 
         var headers = jsonHeaders()
@@ -416,41 +507,10 @@ struct BangumiRepository {
         limit: Int = 24,
         offset: Int = 0
     ) async throws -> BgmPagedResponse<BgmSearchSubjectDTO> {
-        struct RankingFilter: Encodable {
-            let type: [Int]
-            let metaTags: [String]?
-            let airDate: [String]?
-            let nsfw: Bool
-
-            enum CodingKeys: String, CodingKey {
-                case type
-                case metaTags = "meta_tags"
-                case airDate = "air_date"
-                case nsfw
-            }
-        }
-        struct RankingRequestBody: Encodable {
-            let keyword: String
-            let sort: String
-            let filter: RankingFilter
-        }
-
-        let cleanMetaTags = metaTags
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let cleanAirDates = airDateConditions
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        let payload = RankingRequestBody(
-            keyword: "",
+        let payload = Self.makeRankingSubjectsPayload(
             sort: sort,
-            filter: RankingFilter(
-                type: [2],
-                metaTags: cleanMetaTags.isEmpty ? nil : cleanMetaTags,
-                airDate: cleanAirDates.isEmpty ? nil : cleanAirDates,
-                nsfw: false
-            )
+            metaTags: metaTags,
+            airDateConditions: airDateConditions
         )
 
         return try await client.request(

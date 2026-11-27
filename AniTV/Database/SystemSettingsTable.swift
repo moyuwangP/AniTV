@@ -26,6 +26,41 @@ enum SkipOPEDMode: String, CaseIterable, Sendable {
     }
 }
 
+enum SkipOPEDEndOffset: Int, CaseIterable, Identifiable, Sendable {
+    case toEnd = 0
+    case before3Seconds = 3
+    case before5Seconds = 5
+
+    var id: Int { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .toEnd:
+            return "跳到结束"
+        case .before3Seconds:
+            return "结束前 3 秒"
+        case .before5Seconds:
+            return "结束前 5 秒"
+        }
+    }
+}
+
+enum DanmakuServerProvider: String, CaseIterable, Identifiable, Sendable {
+    case dandanplay = "dandanplay"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .dandanplay:
+            return "弹弹 play"
+        case .custom:
+            return "自建弹幕服务器"
+        }
+    }
+}
+
 extension AniTVDatabase {
     nonisolated static let playbackCompletionThresholdSettingKey = "player.playback_completion_threshold"
     nonisolated static let defaultPlaybackCompletionThreshold = 0.9
@@ -33,6 +68,8 @@ extension AniTVDatabase {
     nonisolated static let defaultAutoPlayNext = true
     nonisolated static let skipOPEDModeSettingKey = "player.skip_oped_mode"
     nonisolated static let defaultSkipOPEDMode: SkipOPEDMode = .prompt
+    nonisolated static let skipOPEDEndOffsetSecondsSettingKey = "player.skip_oped_end_offset_seconds"
+    nonisolated static let defaultSkipOPEDEndOffset: SkipOPEDEndOffset = .before3Seconds
     nonisolated static let fallbackOPSkipSecondsSettingKey = "player.fallback_op_skip_seconds"
     nonisolated static let defaultFallbackOPSkipSeconds = 85
     nonisolated static let rememberDanmakuStateSettingKey = "player.remember_danmaku_state"
@@ -41,6 +78,8 @@ extension AniTVDatabase {
     nonisolated static let defaultLastDanmakuEnabled = true
     nonisolated static let danmakuDisplayAreaSettingKey = "player.danmaku_display_area"
     nonisolated static let defaultDanmakuDisplayArea = 1.0
+    nonisolated static let danmakuServerProviderSettingKey = "danmaku.server_provider"
+    nonisolated static let defaultDanmakuServerProvider: DanmakuServerProvider = .dandanplay
     nonisolated static let danmuApiBaseURLSettingKey = "danmaku.danmu_api_base_url"
     nonisolated static let defaultDanmuApiBaseURL = ""
     nonisolated static let danmuApiTokenSettingKey = "danmaku.danmu_api_token"
@@ -192,6 +231,28 @@ extension AniTVDatabase {
                     in: db
                 )
             }
+        }
+        migrator.registerMigration("Seed danmaku server provider setting") { db in
+            let existingURL = try String.fetchOne(
+                db,
+                sql: "SELECT \"value\" FROM \"system_settings\" WHERE \"key\" = ? LIMIT 1",
+                arguments: [danmuApiBaseURLSettingKey]
+            )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let initialProvider: DanmakuServerProvider = existingURL.isEmpty ? .dandanplay : .custom
+            try upsertSystemSetting(
+                key: danmakuServerProviderSettingKey,
+                value: initialProvider.rawValue,
+                valueType: "string",
+                in: db
+            )
+        }
+        migrator.registerMigration("Seed skip OP/ED end offset setting") { db in
+            try upsertSystemSetting(
+                key: skipOPEDEndOffsetSecondsSettingKey,
+                value: String(defaultSkipOPEDEndOffset.rawValue),
+                valueType: "integer",
+                in: db
+            )
         }
     }
 
@@ -457,16 +518,55 @@ extension AniTVDatabase {
             let remember = try await isRememberDanmakuStateEnabled(in: database)
             let lastEnabled = try await isLastDanmakuEnabled(in: database)
             let displayArea = try await danmakuDisplayArea(in: database)
+            let provider = try await danmakuServerProvider(in: database)
             let baseURL = try await danmuApiBaseURL(in: database)
             let token = try await danmuApiToken(in: database)
             UserDefaults.standard.set(remember, forKey: rememberDanmakuStateSettingKey)
             UserDefaults.standard.set(lastEnabled, forKey: lastDanmakuEnabledSettingKey)
             UserDefaults.standard.set(displayArea, forKey: danmakuDisplayAreaSettingKey)
+            UserDefaults.standard.set(provider.rawValue, forKey: danmakuServerProviderSettingKey)
             UserDefaults.standard.set(baseURL, forKey: danmuApiBaseURLSettingKey)
             UserDefaults.standard.set(token, forKey: danmuApiTokenSettingKey)
         } catch {
             print("[SystemSettingsTable] Failed to sync danmaku settings to UserDefaults: \(error)")
         }
+    }
+
+    nonisolated static func danmakuServerProvider(
+        in database: any DatabaseWriter
+    ) async throws -> DanmakuServerProvider {
+        if let value = try await systemSettingValue(
+            forKey: danmakuServerProviderSettingKey,
+            in: database
+        ),
+           let provider = DanmakuServerProvider(rawValue: value) {
+            return provider
+        }
+        let storedURL = try await danmuApiBaseURL(in: database)
+        return storedURL.isEmpty ? .dandanplay : .custom
+    }
+
+    nonisolated static func setDanmakuServerProvider(
+        _ provider: DanmakuServerProvider,
+        in database: any DatabaseWriter
+    ) async throws {
+        UserDefaults.standard.set(provider.rawValue, forKey: danmakuServerProviderSettingKey)
+        try await database.write { db in
+            try upsertSystemSetting(
+                key: danmakuServerProviderSettingKey,
+                value: provider.rawValue,
+                valueType: "string",
+                in: db
+            )
+        }
+    }
+
+    nonisolated static func resolvedDanmakuServerProvider() -> DanmakuServerProvider {
+        if let stored = UserDefaults.standard.string(forKey: danmakuServerProviderSettingKey),
+           let provider = DanmakuServerProvider(rawValue: stored) {
+            return provider
+        }
+        return resolvedDanmuApiBaseURL().isEmpty ? .dandanplay : .custom
     }
 
     nonisolated static func danmuApiBaseURL(
@@ -605,6 +705,36 @@ extension AniTVDatabase {
                 key: skipOPEDModeSettingKey,
                 value: mode.rawValue,
                 valueType: "string",
+                in: db
+            )
+        }
+    }
+
+    nonisolated static func skipOPEDEndOffset(
+        in database: any DatabaseWriter
+    ) async throws -> SkipOPEDEndOffset {
+        let value = try await systemSettingValue(
+            forKey: skipOPEDEndOffsetSecondsSettingKey,
+            in: database
+        )
+        guard let value,
+              let raw = Int(value),
+              let offset = SkipOPEDEndOffset(rawValue: raw) else {
+            return defaultSkipOPEDEndOffset
+        }
+        return offset
+    }
+
+    nonisolated static func setSkipOPEDEndOffset(
+        _ offset: SkipOPEDEndOffset,
+        in database: any DatabaseWriter
+    ) async throws {
+        UserDefaults.standard.set(offset.rawValue, forKey: skipOPEDEndOffsetSecondsSettingKey)
+        try await database.write { db in
+            try upsertSystemSetting(
+                key: skipOPEDEndOffsetSecondsSettingKey,
+                value: String(offset.rawValue),
+                valueType: "integer",
                 in: db
             )
         }

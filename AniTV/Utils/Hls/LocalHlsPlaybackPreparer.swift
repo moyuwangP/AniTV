@@ -8,6 +8,13 @@
 import Foundation
 import Darwin
 
+struct HlsSkippedAdsStats: Equatable, Sendable {
+    let fragmentCount: Int
+    let durationSeconds: Double
+
+    static let zero = HlsSkippedAdsStats(fragmentCount: 0, durationSeconds: 0)
+}
+
 /// Lightweight local proxy session serving filtered HLS playlists to AVPlayer on loopback interface (127.0.0.1)
 final class LocalHlsProxySession: @unchecked Sendable {
     private var serverSocket: Int32 = -1
@@ -17,12 +24,19 @@ final class LocalHlsProxySession: @unchecked Sendable {
     
     private var nextRouteId = 1
     private var remoteRoutes: [String: URL] = [:]
+    private var skippedAdsStats: HlsSkippedAdsStats = .zero
     
     private let headers: [String: String]
     private var initialContent: String = ""
     
     var playlistUrl: URL {
         URL(string: "http://127.0.0.1:\(port)/playlist.m3u8")!
+    }
+
+    var currentSkippedAdsStats: HlsSkippedAdsStats {
+        lock.lock()
+        defer { lock.unlock() }
+        return skippedAdsStats
     }
     
     init(masterContent: String, baseUrl: URL, headers: [String: String]) throws {
@@ -42,9 +56,10 @@ final class LocalHlsProxySession: @unchecked Sendable {
         }
     }
     
-    init(filteredMediaContent: String) throws {
+    init(filteredMediaContent: String, skippedAds: HlsSkippedAdsStats = .zero) throws {
         self.headers = [:]
         self.initialContent = filteredMediaContent
+        self.skippedAdsStats = skippedAds
         try startServer()
     }
     
@@ -174,9 +189,20 @@ final class LocalHlsProxySession: @unchecked Sendable {
         let filterResult = HlsManifestFilter.filter(content: rawManifest, baseUrl: remoteUrl.absoluteString)
         let contentToServe: String
         if filterResult.status == .filtered {
-            print("🛡️ [LocalHlsProxy] Filtered ad chunks from \(remoteUrl.lastPathComponent) (removed \(filterResult.removedGroups.count) groups)!")
+            let fragmentCount = filterResult.removedGroups.reduce(0) { $0 + $1.segmentCount }
+            let durationSeconds = filterResult.removedGroups.reduce(0.0) { $0 + $1.duration }
+            lock.lock()
+            skippedAdsStats = HlsSkippedAdsStats(
+                fragmentCount: fragmentCount,
+                durationSeconds: durationSeconds
+            )
+            lock.unlock()
+            print("🛡️ [LocalHlsProxy] Filtered ad chunks from \(remoteUrl.lastPathComponent) (removed \(filterResult.removedGroups.count) groups, \(fragmentCount) fragments, \(String(format: "%.2f", durationSeconds))s)!")
             contentToServe = HlsManifestFilter.rewriteMediaPlaylistUris(content: filterResult.content, baseUrl: remoteUrl)
         } else {
+            lock.lock()
+            skippedAdsStats = .zero
+            lock.unlock()
             contentToServe = HlsManifestFilter.rewriteMediaPlaylistUris(content: rawManifest, baseUrl: remoteUrl)
         }
         
@@ -241,11 +267,16 @@ final class LocalHlsPlaybackPreparer {
         let playUrl: URL
         let session: LocalHlsProxySession?
     }
+
+    var currentSkippedAdsStats: HlsSkippedAdsStats {
+        currentSession?.currentSkippedAdsStats ?? .zero
+    }
     
     /// Prepares an HLS video stream by downloading the manifest, analyzing for ads,
     /// and starting a local proxy if filtering is needed.
     func prepare(url: String, headers: [String: String]) async -> PreparedResult {
         guard Self.isEnabled else {
+            stopCurrentSession()
             return PreparedResult(playUrl: URL(string: url)!, session: nil)
         }
         
@@ -253,6 +284,7 @@ final class LocalHlsPlaybackPreparer {
               let scheme = requestedUrl.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               requestedUrl.pathExtension.lowercased() == "m3u8" || url.contains(".m3u8") else {
+            stopCurrentSession()
             return PreparedResult(playUrl: URL(string: url)!, session: nil)
         }
         
@@ -264,6 +296,7 @@ final class LocalHlsPlaybackPreparer {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let rawManifest = String(data: data, encoding: .utf8) else {
+                stopCurrentSession()
                 return PreparedResult(playUrl: requestedUrl, session: nil)
             }
             
@@ -272,9 +305,15 @@ final class LocalHlsPlaybackPreparer {
             
             switch filterResult.status {
             case .filtered:
-                print("🛡️ [HlsPlaybackPreparer] Root playlist contains ad chunks! Starting proxy...")
+                let fragmentCount = filterResult.removedGroups.reduce(0) { $0 + $1.segmentCount }
+                let durationSeconds = filterResult.removedGroups.reduce(0.0) { $0 + $1.duration }
+                let adsStats = HlsSkippedAdsStats(
+                    fragmentCount: fragmentCount,
+                    durationSeconds: durationSeconds
+                )
+                print("🛡️ [HlsPlaybackPreparer] Root playlist contains ad chunks (\(fragmentCount) fragments, \(String(format: "%.2f", durationSeconds))s)! Starting proxy...")
                 let rewritten = HlsManifestFilter.rewriteMediaPlaylistUris(content: filterResult.content, baseUrl: baseRemoteUrl)
-                let session = try LocalHlsProxySession(filteredMediaContent: rewritten)
+                let session = try LocalHlsProxySession(filteredMediaContent: rewritten, skippedAds: adsStats)
                 self.currentSession?.closeServer()
                 self.currentSession = session
                 return PreparedResult(playUrl: session.playlistUrl, session: session)
@@ -288,10 +327,12 @@ final class LocalHlsPlaybackPreparer {
                 
             case .unchanged, .unsupported:
                 print("ℹ️ [HlsPlaybackPreparer] No ad filtering needed (\(filterResult.reason ?? "none")), using direct URL.")
+                stopCurrentSession()
                 return PreparedResult(playUrl: requestedUrl, session: nil)
             }
         } catch {
             print("⚠️ [HlsPlaybackPreparer] Failed to prepare HLS stream: \(error). Falling back to direct URL.")
+            stopCurrentSession()
             return PreparedResult(playUrl: requestedUrl, session: nil)
         }
     }

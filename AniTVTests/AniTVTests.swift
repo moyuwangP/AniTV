@@ -9,6 +9,7 @@ import AVFoundation
 import CoreMedia
 import CryptoKit
 import Foundation
+import GRDB
 import XCTest
 @testable import AniTV
 
@@ -370,43 +371,28 @@ final class AniTVTests: XCTestCase {
         )
         XCTAssertEqual(opAlreadySkipped, .none)
 
-        // 3. Fallback OP shows manual prompt even when mode == .auto (never blindly auto-skips!)
-        let fallbackOP = SkipDecisionEngine.evaluate(
+        // 3. No fallback skip prompts when AniSkip has no exact match (plan == .empty)
+        let emptyOP = SkipDecisionEngine.evaluate(
             currentTime: 25,
             duration: 1420,
             plan: .empty,
             mode: .auto,
-            fallbackOPSkipSeconds: 85,
             hasNextEpisode: true,
             skippedKinds: []
         )
-        if case .showPrompt(let action) = fallbackOP {
-            XCTAssertEqual(action.kind, .op)
-            XCTAssertEqual(action.source, .fallback)
-            XCTAssertNil(action.targetSeconds)
-        } else {
-            XCTFail("Expected fallback OP prompt without auto-skip, got \(fallbackOP)")
-        }
+        XCTAssertEqual(emptyOP, .none)
 
-        // 4. Fallback ED offers next-episode prompt near end of episode
-        let fallbackED = SkipDecisionEngine.evaluate(
+        let emptyED = SkipDecisionEngine.evaluate(
             currentTime: 1350,
             duration: 1420,
             plan: .empty,
             mode: .prompt,
-            fallbackOPSkipSeconds: 85,
             hasNextEpisode: true,
             skippedKinds: []
         )
-        if case .showPrompt(let action) = fallbackED {
-            XCTAssertEqual(action.kind, .ed)
-            XCTAssertEqual(action.source, .fallback)
-            XCTAssertTrue(action.switchesToNextEpisode)
-        } else {
-            XCTFail("Expected fallback ED next-episode prompt, got \(fallbackED)")
-        }
+        XCTAssertEqual(emptyED, .none)
 
-        // 5. Off mode returns .none
+        // 4. Off mode returns .none
         let offDecision = SkipDecisionEngine.evaluate(
             currentTime: 70,
             duration: 1420,
@@ -651,24 +637,19 @@ final class AniTVTests: XCTestCase {
             .none
         )
 
-        // Once AniSkip resolves empty or 10s wait times out -> fallback prompt is allowed
-        let fallbackAfterWait = SkipDecisionEngine.evaluate(
-            currentTime: 20,
-            duration: 1420,
-            plan: .empty,
-            mode: .auto,
-            fallbackOPSkipSeconds: 85,
-            hasNextEpisode: true,
-            skippedKinds: [],
-            hasAniSkipResolvedOrTimedOut: true
+        // Once AniSkip resolves empty or 10s wait times out -> still .none without fallback
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 20,
+                duration: 1420,
+                plan: .empty,
+                mode: .auto,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                hasAniSkipResolvedOrTimedOut: true
+            ),
+            .none
         )
-        if case .showPrompt(let action) = fallbackAfterWait {
-            XCTAssertEqual(action.source, .fallback)
-            XCTAssertEqual(action.kind, .op)
-            XCTAssertFalse(action.isCancelSkip)
-        } else {
-            XCTFail("Expected fallback prompt after AniSkip/timeout, got \(fallbackAfterWait)")
-        }
 
         let primaryURL = AniSkipService.buildAniSkipURL(malID: 52991, episodeNumber: 1, episodeLength: 1420)
         XCTAssertEqual(
@@ -859,10 +840,15 @@ final class AniTVTests: XCTestCase {
         XCTAssertEqual(AniTVDatabase.defaultDanmuApiBaseURL, "")
 
         // 2. Mode resolution switches cleanly between official and custom danmu_api
-        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(baseURL: "", token: ""), .official)
-        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(baseURL: "   ", token: "abc"), .official)
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(provider: .dandanplay, baseURL: "", token: ""), .official)
+        // Selecting official ignores any previously saved custom URL
         XCTAssertEqual(
-            DanDanPlayAPI.resolveServerMode(baseURL: " https://danmu.example.com ", token: " token123 "),
+            DanDanPlayAPI.resolveServerMode(provider: .dandanplay, baseURL: "https://danmu.example.com", token: "abc"),
+            .official
+        )
+        XCTAssertEqual(DanDanPlayAPI.resolveServerMode(provider: .custom, baseURL: "   ", token: "abc"), .official)
+        XCTAssertEqual(
+            DanDanPlayAPI.resolveServerMode(provider: .custom, baseURL: " https://danmu.example.com ", token: " token123 "),
             .custom(baseURL: "https://danmu.example.com", token: "token123")
         )
 
@@ -899,14 +885,21 @@ final class AniTVTests: XCTestCase {
         XCTAssertEqual(headers["X-Signature"], expectedSignature)
         XCTAssertEqual(headers["Accept"], "application/json")
 
-        // 5. Database + UserDefaults mode switching (empty <-> custom URL)
+        // 5. Database + UserDefaults mode switching (official <-> custom provider)
         let database = try AniTVDatabase.makeDefaultDatabase()
+        let previousProvider = try await AniTVDatabase.danmakuServerProvider(in: database)
         let previousURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
         let previousToken = try await AniTVDatabase.danmuApiToken(in: database)
+        let previousUDProvider = UserDefaults.standard.string(forKey: AniTVDatabase.danmakuServerProviderSettingKey)
         let previousUDURL = UserDefaults.standard.string(forKey: AniTVDatabase.danmuApiBaseURLSettingKey)
         let previousUDToken = UserDefaults.standard.string(forKey: AniTVDatabase.danmuApiTokenSettingKey)
 
         defer {
+            if let previousUDProvider {
+                UserDefaults.standard.set(previousUDProvider, forKey: AniTVDatabase.danmakuServerProviderSettingKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AniTVDatabase.danmakuServerProviderSettingKey)
+            }
             if let previousUDURL {
                 UserDefaults.standard.set(previousUDURL, forKey: AniTVDatabase.danmuApiBaseURLSettingKey)
             } else {
@@ -918,31 +911,541 @@ final class AniTVTests: XCTestCase {
                 UserDefaults.standard.removeObject(forKey: AniTVDatabase.danmuApiTokenSettingKey)
             }
             Task {
+                try? await AniTVDatabase.setDanmakuServerProvider(previousProvider, in: database)
                 try? await AniTVDatabase.setDanmuApiBaseURL(previousURL, in: database)
                 try? await AniTVDatabase.setDanmuApiToken(previousToken, in: database)
             }
         }
 
+        try await AniTVDatabase.setDanmakuServerProvider(.dandanplay, in: database)
         try await AniTVDatabase.setDanmuApiBaseURL("", in: database)
         try await AniTVDatabase.setDanmuApiToken("", in: database)
         let emptyStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        let defaultProvider = try await AniTVDatabase.danmakuServerProvider(in: database)
         XCTAssertEqual(emptyStoredURL, "")
+        XCTAssertEqual(defaultProvider, .dandanplay)
         XCTAssertEqual(DanDanPlayAPI.resolveServerMode(), .official)
 
+        try await AniTVDatabase.setDanmakuServerProvider(.custom, in: database)
         try await AniTVDatabase.setDanmuApiBaseURL("https://danmu.example.com", in: database)
         try await AniTVDatabase.setDanmuApiToken("secret-token", in: database)
         let customStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        let customProvider = try await AniTVDatabase.danmakuServerProvider(in: database)
         XCTAssertEqual(customStoredURL, "https://danmu.example.com")
+        XCTAssertEqual(customProvider, .custom)
         XCTAssertEqual(
             DanDanPlayAPI.resolveServerMode(),
             .custom(baseURL: "https://danmu.example.com", token: "secret-token")
         )
 
-        // Clearing back to empty restores official mode
-        try await AniTVDatabase.setDanmuApiBaseURL("", in: database)
-        try await AniTVDatabase.setDanmuApiToken("", in: database)
-        let resetStoredURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
-        XCTAssertEqual(resetStoredURL, "")
+        // Switching provider back to official preserves saved URL while routing to official mode
+        try await AniTVDatabase.setDanmakuServerProvider(.dandanplay, in: database)
+        let preservedURL = try await AniTVDatabase.danmuApiBaseURL(in: database)
+        XCTAssertEqual(preservedURL, "https://danmu.example.com")
         XCTAssertEqual(DanDanPlayAPI.resolveServerMode(), .official)
+    }
+
+    func testAutoSourcePriorityBarrierAndPreemptionPolicy() throws {
+        // 1. Higher-priority loading source detection
+        XCTAssertFalse(
+            AnimePlayerContainerView.hasHigherPriorityLoadingSource(
+                before: 0,
+                loadingSourceIndices: [0, 1, 2]
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.hasHigherPriorityLoadingSource(
+                before: 1,
+                loadingSourceIndices: [1, 2, 3]
+            )
+        )
+        XCTAssertTrue(
+            AnimePlayerContainerView.hasHigherPriorityLoadingSource(
+                before: 2,
+                loadingSourceIndices: [0, 2, 3]
+            )
+        )
+
+        // 2. Prefix barrier blocks lower-priority source until higher-priority finishes or 2s timer expires
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldStartQueuedAutoPlayback(
+                candidateSourceIndex: 2,
+                loadingSourceIndices: [0, 3],
+                hasPriorityWaitTimedOut: false
+            )
+        )
+        XCTAssertTrue(
+            AnimePlayerContainerView.shouldStartQueuedAutoPlayback(
+                candidateSourceIndex: 2,
+                loadingSourceIndices: [3],
+                hasPriorityWaitTimedOut: false
+            )
+        )
+        XCTAssertTrue(
+            AnimePlayerContainerView.shouldStartQueuedAutoPlayback(
+                candidateSourceIndex: 2,
+                loadingSourceIndices: [0, 3],
+                hasPriorityWaitTimedOut: true
+            )
+        )
+
+        // 3. Pre-playback preemption only interrupts unresolved auto attempts from lower-priority sources
+        XCTAssertTrue(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 2,
+                incomingSourceIndex: 0,
+                isAttemptingPlayback: true,
+                hasResolvedAutoPlayback: false,
+                hasUserSelectedSource: false
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 1,
+                incomingSourceIndex: 1,
+                isAttemptingPlayback: true,
+                hasResolvedAutoPlayback: false,
+                hasUserSelectedSource: false
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 1,
+                incomingSourceIndex: 2,
+                isAttemptingPlayback: true,
+                hasResolvedAutoPlayback: false,
+                hasUserSelectedSource: false
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 2,
+                incomingSourceIndex: 0,
+                isAttemptingPlayback: true,
+                hasResolvedAutoPlayback: true,
+                hasUserSelectedSource: false
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 2,
+                incomingSourceIndex: 0,
+                isAttemptingPlayback: true,
+                hasResolvedAutoPlayback: false,
+                hasUserSelectedSource: true
+            )
+        )
+        XCTAssertFalse(
+            AnimePlayerContainerView.shouldPreemptAutoPlayback(
+                activeSourceIndex: 2,
+                incomingSourceIndex: 0,
+                isAttemptingPlayback: false,
+                hasResolvedAutoPlayback: false,
+                hasUserSelectedSource: false
+            )
+        )
+    }
+
+    func testSkipOPEDEndOffsetSettingAndTargetResolution() async throws {
+        // 1. Default is .before3Seconds (3s before OP/ED end)
+        XCTAssertEqual(AniTVDatabase.defaultSkipOPEDEndOffset, .before3Seconds)
+        XCTAssertEqual(AniTVDatabase.defaultSkipOPEDEndOffset.rawValue, 3)
+
+        // 2. Database persistence round-trip
+        let database = try AniTVDatabase.makeDefaultDatabase()
+        let previousOffset = try await AniTVDatabase.skipOPEDEndOffset(in: database)
+        let previousUDOffset = UserDefaults.standard.object(forKey: AniTVDatabase.skipOPEDEndOffsetSecondsSettingKey)
+
+        defer {
+            if let previousUDOffset {
+                UserDefaults.standard.set(previousUDOffset, forKey: AniTVDatabase.skipOPEDEndOffsetSecondsSettingKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AniTVDatabase.skipOPEDEndOffsetSecondsSettingKey)
+            }
+            Task {
+                try? await AniTVDatabase.setSkipOPEDEndOffset(previousOffset, in: database)
+            }
+        }
+
+        for offset in SkipOPEDEndOffset.allCases {
+            try await AniTVDatabase.setSkipOPEDEndOffset(offset, in: database)
+            let loaded = try await AniTVDatabase.skipOPEDEndOffset(in: database)
+            XCTAssertEqual(loaded, offset)
+        }
+
+        // 3. Resolved skip target seconds for OP (60...150) & non-ending ED (1200...1290)
+        let exactOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .aniSkip)
+        let midED = SkipSegment(kind: .ed, startTime: 1200, endTime: 1290, source: .aniSkip)
+        let plan = EpisodeSkipPlan(op: exactOP, ed: midED)
+
+        XCTAssertEqual(
+            SkipDecisionEngine.resolvedSkipTargetSeconds(for: exactOP, endOffset: .toEnd, duration: 1420),
+            150,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.resolvedSkipTargetSeconds(for: exactOP, endOffset: .before3Seconds, duration: 1420),
+            147,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.resolvedSkipTargetSeconds(for: exactOP, endOffset: .before5Seconds, duration: 1420),
+            145,
+            accuracy: 0.001
+        )
+
+        if case .showPrompt(let action) = SkipDecisionEngine.evaluate(
+            currentTime: 70,
+            duration: 1420,
+            plan: plan,
+            mode: .prompt,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            endOffset: .before3Seconds
+        ) {
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertEqual(action.targetSeconds ?? -1, 147, accuracy: 0.001)
+        } else {
+            XCTFail("Expected OP prompt with before3Seconds target")
+        }
+
+        if case .showPrompt(let action) = SkipDecisionEngine.evaluate(
+            currentTime: 1210,
+            duration: 1420,
+            plan: plan,
+            mode: .prompt,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            endOffset: .before5Seconds
+        ) {
+            XCTAssertEqual(action.kind, .ed)
+            XCTAssertFalse(action.switchesToNextEpisode)
+            XCTAssertEqual(action.targetSeconds ?? -1, 1285, accuracy: 0.001)
+        } else {
+            XCTFail("Expected mid-episode ED prompt with before5Seconds target")
+        }
+
+        // 4. Backward-seek guard: past (targetSeconds - 1.0) must return .none in both prompt and auto modes
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 146,
+                duration: 1420,
+                plan: plan,
+                mode: .prompt,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                endOffset: .before5Seconds
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 146,
+                duration: 1420,
+                plan: plan,
+                mode: .auto,
+                fallbackOPSkipSeconds: 85,
+                hasNextEpisode: true,
+                skippedKinds: [],
+                endOffset: .before5Seconds
+            ),
+            .none
+        )
+
+        // 5. Ending ED near episode end still switches to next episode even with .before5Seconds
+        let endingED = SkipSegment(kind: .ed, startTime: 1320, endTime: 1415, source: .aniSkip)
+        let endingPlan = EpisodeSkipPlan(op: nil, ed: endingED)
+        if case .showPrompt(let action) = SkipDecisionEngine.evaluate(
+            currentTime: 1330,
+            duration: 1420,
+            plan: endingPlan,
+            mode: .prompt,
+            fallbackOPSkipSeconds: 85,
+            hasNextEpisode: true,
+            skippedKinds: [],
+            endOffset: .before5Seconds
+        ) {
+            XCTAssertEqual(action.kind, .ed)
+            XCTAssertTrue(action.switchesToNextEpisode)
+            XCTAssertNil(action.targetSeconds)
+        } else {
+            XCTFail("Expected ending ED prompt to switch to next episode")
+        }
+    }
+
+    func testPostAutoSkipUndoActionAndNoReskip() throws {
+        XCTAssertEqual(SkipDecisionEngine.postAutoSkipUndoDurationSeconds, 10)
+
+        let exactOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .aniSkip)
+        let exactPlan = EpisodeSkipPlan(op: exactOP, ed: nil)
+
+        let undoAction = SkipDecisionEngine.makeUndoAutoSkipAction(
+            for: exactOP,
+            returnToSeconds: 61.5
+        )
+        XCTAssertTrue(undoAction.isUndoAutoSkip)
+        XCTAssertFalse(undoAction.isCancelSkip)
+        XCTAssertEqual(undoAction.kind, .op)
+        XCTAssertEqual(undoAction.title, "回退跳过")
+        XCTAssertEqual(undoAction.targetSeconds ?? -1, 61.5, accuracy: 0.001)
+        XCTAssertFalse(undoAction.switchesToNextEpisode)
+
+        // After user taps undo (recording both skippedKinds and cancelledKinds for .op),
+        // returning to 61.5s must not re-trigger auto-skip or prompt again.
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 61.5,
+                duration: 1420,
+                plan: exactPlan,
+                mode: .auto,
+                hasNextEpisode: true,
+                skippedKinds: [.op],
+                cancelledKinds: [.op],
+                endOffset: .before3Seconds
+            ),
+            .none
+        )
+    }
+
+    func testAniSkipEpisodeLengthValidationDowngradeAndBoundaryClamping() async throws {
+        // 1. Validate length delta / ratio thresholds
+        XCTAssertEqual(
+            SkipDecisionEngine.validateEpisodeLength(localDuration: 1440, remoteEpisodeLength: nil),
+            .trusted
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.validateEpisodeLength(localDuration: 1440, remoteEpisodeLength: 1450),
+            .trusted
+        )
+        // Cross-version Netflix (+112s) -> downgrade auto-skip to manual prompt
+        XCTAssertEqual(
+            SkipDecisionEngine.validateEpisodeLength(localDuration: 1552, remoteEpisodeLength: 1440),
+            .downgradeToPrompt
+        )
+        // Special / double-length episode or short trailer -> reject
+        XCTAssertEqual(
+            SkipDecisionEngine.validateEpisodeLength(localDuration: 2880, remoteEpisodeLength: 1440),
+            .rejected
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.validateEpisodeLength(localDuration: 300, remoteEpisodeLength: 1440),
+            .rejected
+        )
+
+        // 2. SkipDecisionEngine behavior under trusted / downgraded / rejected remote length
+        let exactOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .aniSkip)
+
+        let trustedPlan = EpisodeSkipPlan(op: exactOP, ed: nil, remoteEpisodeLength: 1450)
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 70,
+                duration: 1440,
+                plan: trustedPlan,
+                mode: .auto,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .autoSkip(exactOP)
+        )
+
+        let crossVersionPlan = EpisodeSkipPlan(op: exactOP, ed: nil, remoteEpisodeLength: 1440)
+        if case .showPrompt(let action) = SkipDecisionEngine.evaluate(
+            currentTime: 70,
+            duration: 1552,
+            plan: crossVersionPlan,
+            mode: .auto,
+            hasNextEpisode: true,
+            skippedKinds: []
+        ) {
+            XCTAssertFalse(action.isCancelSkip)
+            XCTAssertEqual(action.kind, .op)
+            XCTAssertEqual(action.title, "跳过片头")
+        } else {
+            XCTFail("Expected auto mode to downgrade to prompt on cross-version length delta")
+        }
+
+        let rejectedPlan = EpisodeSkipPlan(op: exactOP, ed: nil, remoteEpisodeLength: 1440)
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 70,
+                duration: 2880,
+                plan: rejectedPlan,
+                mode: .auto,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 70,
+                duration: 2880,
+                plan: rejectedPlan,
+                mode: .prompt,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .none
+        )
+
+        // 3. User custom preference bypasses remote length validation
+        let customOP = SkipSegment(kind: .op, startTime: 60, endTime: 150, source: .custom)
+        let customPlan = EpisodeSkipPlan(op: customOP, ed: nil, remoteEpisodeLength: 1440)
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 70,
+                duration: 2880,
+                plan: customPlan,
+                mode: .auto,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .autoSkip(customOP)
+        )
+
+        // 4. ED boundary clamping & out-of-bounds filtering
+        let slightlyLongED = SkipSegment(kind: .ed, startTime: 1340, endTime: 1450, source: .aniSkip)
+        let clampedPlan = EpisodeSkipPlan(op: nil, ed: slightlyLongED, remoteEpisodeLength: 1450)
+        if case .showPrompt(let action) = SkipDecisionEngine.evaluate(
+            currentTime: 1350,
+            duration: 1420,
+            plan: clampedPlan,
+            mode: .prompt,
+            hasNextEpisode: true,
+            skippedKinds: []
+        ) {
+            XCTAssertEqual(action.kind, .ed)
+            XCTAssertTrue(action.switchesToNextEpisode)
+        } else {
+            XCTFail("Expected clamped ED near episode end to show next-episode prompt")
+        }
+
+        let outOfBoundsED = SkipSegment(kind: .ed, startTime: 1420, endTime: 1500, source: .aniSkip)
+        let outOfBoundsPlan = EpisodeSkipPlan(op: nil, ed: outOfBoundsED, remoteEpisodeLength: 1500)
+        XCTAssertEqual(
+            SkipDecisionEngine.evaluate(
+                currentTime: 1418,
+                duration: 1420,
+                plan: outOfBoundsPlan,
+                mode: .prompt,
+                hasNextEpisode: true,
+                skippedKinds: []
+            ),
+            .none
+        )
+
+        // 5. CachedAniSkipEntry SQLite round-trip with remoteEpisodeLength
+        let database = try AniTVDatabase.makeDefaultDatabase()
+        let syntheticSubjectID = 999_999_001
+        let syntheticEpisodeNumber = 1
+        defer {
+            Task {
+                try? await database.write { db in
+                    try db.execute(
+                        sql: "DELETE FROM \"aniskip_episode_cache\" WHERE \"subject_id\" = ? AND \"episode_number\" = ?",
+                        arguments: [syntheticSubjectID, syntheticEpisodeNumber]
+                    )
+                }
+            }
+        }
+
+        let entry = CachedAniSkipEntry(
+            subjectID: syntheticSubjectID,
+            episodeNumber: syntheticEpisodeNumber,
+            opStart: 13.0,
+            opEnd: 103.0,
+            edStart: 1343.9,
+            edEnd: 1433.8,
+            remoteEpisodeLength: 1548.2601,
+            found: true,
+            fetchedAt: Date().timeIntervalSince1970
+        )
+        try await AniTVDatabase.upsertAniSkipEntry(entry, in: database)
+        let loaded = try await AniTVDatabase.cachedAniSkipEntry(
+            subjectID: syntheticSubjectID,
+            episodeNumber: syntheticEpisodeNumber,
+            in: database
+        )
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.remoteEpisodeLength ?? -1, 1548.2601, accuracy: 0.0001)
+    }
+
+    func testPlayerDebugSnapshotFormatting() throws {
+        XCTAssertEqual(PlayerDebugSnapshot.formatBitrateMbps(1_230_000), "1.23 Mbps")
+        XCTAssertEqual(PlayerDebugSnapshot.formatBitrateMbps(120_000), "0.12 Mbps")
+        XCTAssertEqual(PlayerDebugSnapshot.formatBitrateMbps(0), "N/A")
+
+        XCTAssertEqual(PlayerDebugSnapshot.formatSpeed(114_000), "114 Kbps")
+        XCTAssertEqual(PlayerDebugSnapshot.formatSpeed(2_500_000), "2.50 Mbps")
+        XCTAssertEqual(PlayerDebugSnapshot.formatSpeed(0), "0 Kbps")
+
+        XCTAssertEqual(PlayerDebugSnapshot.formatBytes(512), "512 B")
+        XCTAssertEqual(PlayerDebugSnapshot.formatBytes(514 * 1024), "514 KB")
+        XCTAssertEqual(PlayerDebugSnapshot.formatBytes(1_572_864), "1.50 MB")
+
+        let plan = EpisodeSkipPlan(
+            op: SkipSegment(kind: .op, startTime: 13.00, endTime: 103.05, source: .aniSkip),
+            ed: SkipSegment(kind: .ed, startTime: 1343.90, endTime: 1433.88, source: .aniSkip),
+            remoteEpisodeLength: 1548.26
+        )
+        XCTAssertEqual(
+            PlayerDebugSnapshot.formatAniSkipIntervals(plan),
+            "OP[13.00, 103.05], ED[1343.90, 1433.88], MATCHED EPISODE LENGTH: 1548.26"
+        )
+        XCTAssertEqual(PlayerDebugSnapshot.formatAniSkipIntervals(.empty), "NONE")
+
+        XCTAssertEqual(
+            PlayerDebugSnapshot.formatSkippedAds(HlsSkippedAdsStats(fragmentCount: 3, durationSeconds: 30.0)),
+            "3 (30.00s)"
+        )
+        XCTAssertEqual(
+            PlayerDebugSnapshot.formatSkippedAds(.zero),
+            "0 (0.00s)"
+        )
+
+        XCTAssertEqual(DanmakuDebugStatus.loading.formattedText, "LOADING")
+        XCTAssertEqual(DanmakuDebugStatus.matchMissed.formattedText, "MATCH MISSED")
+        XCTAssertEqual(DanmakuDebugStatus.loadFailed.formattedText, "LOAD FAILED")
+        XCTAssertEqual(DanmakuDebugStatus.loaded(114).formattedText, "114 LOADED")
+
+        let snapshot = PlayerDebugSnapshot(
+            playbackURL: "https://example.xyz/video.m3u8",
+            videoFormat: "H264, SDR, BT.709",
+            audioFormat: "AAC, 48kHz, STEREO 2.0",
+            resolution: "1920x1080@30",
+            averageVideoBitrate: "1.23 Mbps",
+            averageAudioBitrate: "0.12 Mbps",
+            connectionSpeed: "114 Kbps",
+            networkActivity: "514 KB",
+            bufferHealth: "13.48 s",
+            frameDrop: "0 of 114",
+            skippedAds: "3 (30.00s)",
+            aniSkipIntervals: PlayerDebugSnapshot.formatAniSkipIntervals(plan),
+            danmakuStatus: DanmakuDebugStatus.loaded(114).formattedText
+        )
+
+        let expectedReport = """
+        PLAYBACK URL: https://example.xyz/video.m3u8
+
+        VIDEO FORMAT: H264, SDR, BT.709
+        AUDIO FORMAT: AAC, 48kHz, STEREO 2.0
+        RESOLUTION: 1920x1080@30
+        AVERAGE VIDEO BITRATE: 1.23 Mbps
+        AVERAGE AUDIO BITRATE: 0.12 Mbps
+
+        CONNECTION SPEED: 114 Kbps
+        NETWORK ACTIVITY: 514 KB
+        BUFFER HEALTH: 13.48 s
+
+        FRAME DROP: 0 of 114
+
+        SKIPPED ADS: 3 (30.00s)
+        ANISKIP INTERVALS: OP[13.00, 103.05], ED[1343.90, 1433.88], MATCHED EPISODE LENGTH: 1548.26
+        DANMAKU STATUS: 114 LOADED
+        """
+        XCTAssertEqual(snapshot.formattedReport, expectedReport)
     }
 }

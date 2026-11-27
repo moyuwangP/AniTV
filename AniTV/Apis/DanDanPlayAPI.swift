@@ -47,9 +47,13 @@ final class DanDanPlayAPI {
     // MARK: - Mode & Endpoint Resolution
 
     nonisolated static func resolveServerMode(
+        provider: DanmakuServerProvider = AniTVDatabase.resolvedDanmakuServerProvider(),
         baseURL: String = AniTVDatabase.resolvedDanmuApiBaseURL(),
         token: String = AniTVDatabase.resolvedDanmuApiToken()
     ) -> DanmakuServerMode {
+        guard provider == .custom else {
+            return .official
+        }
         let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBaseURL.isEmpty else {
             return .official
@@ -191,8 +195,12 @@ final class DanDanPlayAPI {
 
     // MARK: - Connection Test (Settings)
 
-    func testConnection(baseURL: String, token: String) async -> Result<String, Error> {
-        let mode = Self.resolveServerMode(baseURL: baseURL, token: token)
+    func testConnection(
+        provider: DanmakuServerProvider = .custom,
+        baseURL: String,
+        token: String
+    ) async -> Result<String, Error> {
+        let mode = Self.resolveServerMode(provider: provider, baseURL: baseURL, token: token)
         let request: URLRequest
         let isOfficial: Bool
 

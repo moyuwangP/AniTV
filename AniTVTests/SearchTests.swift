@@ -637,4 +637,43 @@ final class SearchTests: XCTestCase {
         let recordedCalls = await recorder.allCalls()
         XCTAssertEqual(recordedCalls.count, 9)
     }
+
+    func testRankSortAddsPositiveRankFilterForSearchAndRankingPayloads() throws {
+        let searchRankRequest = BangumiRepository.makeSearchSubjectsRequest(
+            keyword: "",
+            sort: .rank,
+            tags: ["奇幻"]
+        )
+        let searchRankData = try JSONEncoder().encode(searchRankRequest)
+        let searchRankJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: searchRankData) as? [String: Any])
+        let searchRankFilter = try XCTUnwrap(searchRankJSON["filter"] as? [String: Any])
+        XCTAssertEqual(searchRankFilter["rank"] as? [String], [">0"])
+
+        for sort in [BangumiSearchSort.match, .heat, .score] {
+            let request = BangumiRepository.makeSearchSubjectsRequest(keyword: "芙莉莲", sort: sort)
+            let data = try JSONEncoder().encode(request)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let filter = try XCTUnwrap(json["filter"] as? [String: Any])
+            XCTAssertNil(filter["rank"])
+        }
+
+        let rankingRankPayload = BangumiRepository.makeRankingSubjectsPayload(
+            sort: "rank",
+            metaTags: ["TV", " 日本 "],
+            airDateConditions: [">=2025-01-01", "<2026-01-01"]
+        )
+        let rankingRankData = try JSONEncoder().encode(rankingRankPayload)
+        let rankingRankJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: rankingRankData) as? [String: Any])
+        let rankingRankFilter = try XCTUnwrap(rankingRankJSON["filter"] as? [String: Any])
+        XCTAssertEqual(rankingRankFilter["rank"] as? [String], [">0"])
+        XCTAssertEqual(rankingRankFilter["meta_tags"] as? [String], ["TV", "日本"])
+
+        for sort in ["score", "heat"] {
+            let payload = BangumiRepository.makeRankingSubjectsPayload(sort: sort)
+            let data = try JSONEncoder().encode(payload)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let filter = try XCTUnwrap(json["filter"] as? [String: Any])
+            XCTAssertNil(filter["rank"])
+        }
+    }
 }

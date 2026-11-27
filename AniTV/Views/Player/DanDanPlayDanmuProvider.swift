@@ -24,9 +24,9 @@ class DanDanPlayDanmuProvider: DanmuProviderProtocol {
     private var lastTime: TimeInterval = 0
     private var danmuIdx: Int = 0
 
-    var onCompletion: ((_ success: Bool) -> Void)?
+    var onCompletion: ((_ success: Bool, _ count: Int) -> Void)?
 
-    init(episodeId: Int, airDateString: String? = nil, onCompletion: ((_ success: Bool) -> Void)? = nil) {
+    init(episodeId: Int, airDateString: String? = nil, onCompletion: ((_ success: Bool, _ count: Int) -> Void)? = nil) {
         self.onCompletion = onCompletion
         Task {
             await fetchComments(episodeId: episodeId, airDateString: airDateString)
@@ -79,10 +79,10 @@ class DanDanPlayDanmuProvider: DanmuProviderProtocol {
             self.danmuIdx = 0
             self.lastTime = 0
             print("[DanmuAPI] Loaded \(self.allDanmus.count) danmus for episode \(episodeId)")
-            onCompletion?(true)
+            onCompletion?(true, self.allDanmus.count)
         } catch {
             print("[DanmuAPI] Failed to fetch comments for episode \(episodeId): \(error)")
-            onCompletion?(false)
+            onCompletion?(false, 0)
         }
     }
 

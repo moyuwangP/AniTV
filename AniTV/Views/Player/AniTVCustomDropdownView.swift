@@ -62,6 +62,7 @@ struct AniTVCustomDropdownView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 10)
                 }
+                .frame(height: 146)
                 .onAppear {
                     focusedEpisodeID = currentEpisode.id
                     DispatchQueue.main.async {
@@ -77,8 +78,8 @@ struct AniTVCustomDropdownView: View {
             }
         }
         .padding(.horizontal, 64)
-        .padding(.vertical, 32)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity, minHeight: 270, idealHeight: 270, maxHeight: 270, alignment: .topLeading)
     }
 
     private func formattedNumber(for episode: BgmEpisodeInfo) -> String {

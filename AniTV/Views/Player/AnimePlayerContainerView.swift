@@ -146,6 +146,10 @@ struct AnimePlayerContainerView: View {
     @State private var queuedVideoResourceKeys: Set<QueuedVideoResourceKey> = []
     @State private var attemptedAutoResourceKeys: Set<QueuedVideoResourceKey> = []
     @State private var isAttemptingPlayback = false
+    @State private var activeAutoAttemptResource: QueuedVideoResource?
+    @State private var prioritySourceWaitTask: Task<Void, Never>?
+    @State private var hasPriorityWaitTimedOut = false
+    @State private var activePlaybackAttemptID = 0
     @State private var fetchSourcesTask: Task<Void, Never>?
     @State private var playbackTask: Task<Void, Never>?
     @State private var lastPlaybackPosition: CMTime?
@@ -165,14 +169,14 @@ struct AnimePlayerContainerView: View {
     @State private var danmuManager: DanmuViewManager?
     @State private var isDanmakuAvailable = true
     @State private var skipOPEDMode: SkipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
-    @State private var fallbackOPSkipSeconds: Int = AniTVDatabase.defaultFallbackOPSkipSeconds
+    @State private var skipOPEDEndOffset: SkipOPEDEndOffset = AniTVDatabase.defaultSkipOPEDEndOffset
     @State private var episodeSkipPlan: EpisodeSkipPlan = .empty
     @State private var activeSkipAction: PlayerSkipContextualAction?
+    @State private var undoSkipAction: PlayerSkipContextualAction?
+    @State private var undoSkipTask: Task<Void, Never>?
     @State private var skippedSegmentKinds: Set<SkipSegmentKind> = []
     @State private var skipTimeObserver: Any?
     @State private var skipPlanTask: Task<Void, Never>?
-    @State private var skipToastMessage: String?
-    @State private var skipToastTask: Task<Void, Never>?
     @State private var cancelledSegmentKinds: Set<SkipSegmentKind> = []
     @State private var aniSkipResolvedPlaybackTime: Double?
     @State private var isDanmakuLoadCompleted = false
@@ -182,6 +186,11 @@ struct AnimePlayerContainerView: View {
     @State private var hasCompletedInitialStartupGate = false
     @State private var startupWaitTask: Task<Void, Never>?
     @State private var danmakuTask: Task<Void, Never>?
+    @State private var isDebugOverlayPresented = false
+    @State private var debugSnapshot: PlayerDebugSnapshot?
+    @State private var lastDebugBytesTransferred: Int64 = 0
+    @State private var currentPlaybackURL: String?
+    @State private var danmakuDebugStatus: DanmakuDebugStatus = .loading
 
     let episodeInfo: BgmEpisodeInfo
     let episodes: [BgmEpisodeInfo]
@@ -354,6 +363,43 @@ struct AnimePlayerContainerView: View {
         }.map(\.element)
     }
 
+    nonisolated static let prioritySourceWaitWindowSeconds: Double = 2.0
+
+    nonisolated static func hasHigherPriorityLoadingSource(
+        before candidateSourceIndex: Int,
+        loadingSourceIndices: Set<Int>
+    ) -> Bool {
+        loadingSourceIndices.contains { $0 < candidateSourceIndex }
+    }
+
+    nonisolated static func shouldStartQueuedAutoPlayback(
+        candidateSourceIndex: Int,
+        loadingSourceIndices: Set<Int>,
+        hasPriorityWaitTimedOut: Bool
+    ) -> Bool {
+        hasPriorityWaitTimedOut || !hasHigherPriorityLoadingSource(
+            before: candidateSourceIndex,
+            loadingSourceIndices: loadingSourceIndices
+        )
+    }
+
+    nonisolated static func shouldPreemptAutoPlayback(
+        activeSourceIndex: Int?,
+        incomingSourceIndex: Int,
+        isAttemptingPlayback: Bool,
+        hasResolvedAutoPlayback: Bool,
+        hasUserSelectedSource: Bool
+    ) -> Bool {
+        isAttemptingPlayback
+            && !hasResolvedAutoPlayback
+            && !hasUserSelectedSource
+            && (activeSourceIndex.map { incomingSourceIndex < $0 } ?? false)
+    }
+
+    private var effectiveSkipContextualAction: PlayerSkipContextualAction? {
+        undoSkipAction ?? activeSkipAction
+    }
+
     var body: some View {
         ZStack {
             AdvancedVideoPlayer(
@@ -365,11 +411,8 @@ struct AnimePlayerContainerView: View {
                 isSourcePanelPresented: $isSourcePanelPresented,
                 danmuManager: danmuManager,
                 isDanmakuAvailable: isDanmakuAvailable,
-                activeSkipAction: activeSkipAction,
-                skipOPEDMode: skipOPEDMode,
-                skipPlanSourceDescription: episodeSkipPlan.sourceDescription,
-                hasCustomSkipPreference: episodeSkipPlan.hasCustomPreference,
-                fallbackOPSkipSeconds: fallbackOPSkipSeconds,
+                activeSkipAction: effectiveSkipContextualAction,
+                isDebugOverlayPresented: $isDebugOverlayPresented,
                 onExitRequest: onExitRequest,
                 onSelectEpisode: onSelectEpisode,
                 onDanmakuToggled: { newEnabled in
@@ -379,46 +422,38 @@ struct AnimePlayerContainerView: View {
                     AniTVDatabase.persistDanmakuDisplayArea(newArea, in: database)
                 },
                 onPerformSkipAction: handlePerformSkipAction,
-                onChangeSkipMode: handleChangeSkipOPEDMode,
-                onManualFallbackSkipOP: handleManualFallbackSkipOP,
-                onRememberCurrentAsOPEnd: handleRememberCurrentAsOPEnd,
-                onClearCustomSkipPreference: handleClearCustomSkipPreference,
                 onSourceSelected: handleUserSelectedResource
             )
                 .ignoresSafeArea()
 
-            if let skipToastMessage {
-                VStack {
-                    HStack {
-                        Spacer()
-                        HStack(spacing: 10) {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(Color.cyan)
+            if isDebugOverlayPresented {
+                VStack(alignment: .leading, spacing: 0) {
+                    PlayerDebugOverlayView(
+                        snapshot: debugSnapshot ?? PlayerDebugSnapshot(
+                            playbackURL: currentPlaybackURL ?? "N/A",
+                            videoFormat: "N/A",
+                            audioFormat: "N/A",
+                            resolution: "N/A",
+                            averageVideoBitrate: "N/A",
+                            averageAudioBitrate: "N/A",
+                            connectionSpeed: "0 Kbps",
+                            networkActivity: "0 B",
+                            bufferHealth: "0.00 s",
+                            frameDrop: "0 of 0",
+                            skippedAds: PlayerDebugSnapshot.formatSkippedAds(
+                                LocalHlsPlaybackPreparer.shared.currentSkippedAdsStats
+                            ),
+                            aniSkipIntervals: PlayerDebugSnapshot.formatAniSkipIntervals(episodeSkipPlan),
+                            danmakuStatus: danmakuDebugStatus.formattedText
+                        )
+                    )
+                    .padding(.top, 48)
+                    .padding(.leading, 64)
 
-                            Text(skipToastMessage)
-                                .font(.system(size: 20, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 12)
-                        .background(
-                            Capsule()
-                                .fill(.ultraThinMaterial)
-                                .overlay(Capsule().fill(Color.black.opacity(0.45)))
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.white.opacity(0.22), lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-                        .padding(.top, 52)
-                        .padding(.trailing, 64)
-                    }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(2)
             }
 
@@ -452,6 +487,25 @@ struct AnimePlayerContainerView: View {
 //            }
         }
         .animation(.easeOut(duration: 0.2), value: isSourcePanelPresented)
+        .task(id: isDebugOverlayPresented) {
+            guard isDebugOverlayPresented else {
+                lastDebugBytesTransferred = 0
+                return
+            }
+            while !Task.isCancelled && isDebugOverlayPresented {
+                var previousBytes = lastDebugBytesTransferred
+                debugSnapshot = await PlayerDebugSnapshot.collect(
+                    player: player,
+                    playbackURL: currentPlaybackURL,
+                    episodeSkipPlan: episodeSkipPlan,
+                    danmakuStatus: danmakuDebugStatus,
+                    skippedAds: LocalHlsPlaybackPreparer.shared.currentSkippedAdsStats,
+                    previousBytesTransferred: &previousBytes
+                )
+                lastDebugBytesTransferred = previousBytes
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
         .onChange(of: isSourcePanelPresented) { _, isPresented in
             guard isPresented else { return }
             sourcePanelPresentationID += 1
@@ -470,13 +524,23 @@ struct AnimePlayerContainerView: View {
             queuedVideoResourceKeys = []
             attemptedAutoResourceKeys = []
             isAttemptingPlayback = false
+            activeAutoAttemptResource = nil
+            hasPriorityWaitTimedOut = false
+            cancelPrioritySourceWaitTimer()
+            activePlaybackAttemptID += 1
             didFinishPlayback = false
             didSyncCompletionToBangumi = false
             skippedSegmentKinds = []
             cancelledSegmentKinds = []
             activeSkipAction = nil
+            clearUndoSkipAction()
             episodeSkipPlan = .empty
             aniSkipResolvedPlaybackTime = nil
+            isDebugOverlayPresented = false
+            debugSnapshot = nil
+            lastDebugBytesTransferred = 0
+            currentPlaybackURL = nil
+            danmakuDebugStatus = .loading
             isDanmakuAvailable = true
             isDanmakuLoadCompleted = false
             isAniSkipLoadCompleted = false
@@ -516,6 +580,9 @@ struct AnimePlayerContainerView: View {
             finalizePlaybackProgress(trigger: "exit", shouldSyncCompletionToBangumi: true)
             fetchSourcesTask?.cancel()
             fetchSourcesTask = nil
+            cancelPrioritySourceWaitTimer()
+            activeAutoAttemptResource = nil
+            activePlaybackAttemptID += 1
             playbackTask?.cancel()
             playbackTask = nil
             startupWaitTask?.cancel()
@@ -524,8 +591,7 @@ struct AnimePlayerContainerView: View {
             danmakuTask = nil
             skipPlanTask?.cancel()
             skipPlanTask = nil
-            skipToastTask?.cancel()
-            skipToastTask = nil
+            clearUndoSkipAction()
             Task { @MainActor in
                 mediaResolver.cancelResolve()
             }
@@ -543,6 +609,9 @@ struct AnimePlayerContainerView: View {
     private func handleUserSelectedResource(sourceIndex: Int, resourceIndex: Int, resource: VideoResource) {
         hasUserSelectedSource = true
         hasResolvedAutoPlayback = true
+        activeAutoAttemptResource = nil
+        cancelPrioritySourceWaitTimer()
+        clearUndoSkipAction()
         startPlaybackAttempt(
             sourceIndex: sourceIndex,
             resourceIndex: resourceIndex,
@@ -558,6 +627,8 @@ struct AnimePlayerContainerView: View {
         isUserInitiated: Bool
     ) {
         isAttemptingPlayback = true
+        activePlaybackAttemptID += 1
+        let attemptID = activePlaybackAttemptID
         if !hasCompletedInitialStartupGate {
             startupWaitTask?.cancel()
             startupWaitTask = nil
@@ -568,25 +639,101 @@ struct AnimePlayerContainerView: View {
         statusObservation?.invalidate()
         statusObservation = nil
         sourcePanelModel.beginSelectionAttempt(sourceIndex: sourceIndex, resourceIndex: resourceIndex)
-        onSwitch(resource: resource, isUserInitiated: isUserInitiated)
+        onSwitch(resource: resource, isUserInitiated: isUserInitiated, attemptID: attemptID)
+    }
+
+    private func startPrioritySourceWaitTimerIfNeeded() {
+        guard prioritySourceWaitTask == nil, !hasPriorityWaitTimedOut else { return }
+        let waitNanoseconds = UInt64(Self.prioritySourceWaitWindowSeconds * 1_000_000_000)
+        prioritySourceWaitTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: waitNanoseconds)
+            guard !Task.isCancelled else { return }
+            prioritySourceWaitTask = nil
+            hasPriorityWaitTimedOut = true
+            attemptNextQueuedResourceIfNeeded()
+        }
+    }
+
+    private func cancelPrioritySourceWaitTimer() {
+        prioritySourceWaitTask?.cancel()
+        prioritySourceWaitTask = nil
+    }
+
+    private func preemptCurrentAutoPlaybackAttempt() {
+        if let preempted = activeAutoAttemptResource {
+            let key = QueuedVideoResourceKey(
+                sourceIndex: preempted.sourceIndex,
+                resourceIndex: preempted.resourceIndex
+            )
+            attemptedAutoResourceKeys.remove(key)
+            if !queuedVideoResourceKeys.contains(key) {
+                queuedVideoResources.append(preempted)
+                queuedVideoResourceKeys.insert(key)
+                sortQueuedVideoResources()
+            }
+        }
+        activeAutoAttemptResource = nil
+        isAttemptingPlayback = false
+        activePlaybackAttemptID += 1
+        playbackTask?.cancel()
+        playbackTask = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        mediaResolver.cancelResolve()
+        player.replaceCurrentItem(with: nil)
+        sourcePanelModel.clearPendingSelection()
     }
 
     private func attemptNextQueuedResourceIfNeeded() {
         guard !hasUserSelectedSource, !hasResolvedAutoPlayback, !isAttemptingPlayback else { return }
 
-        while !queuedVideoResources.isEmpty {
-            let next = queuedVideoResources.removeFirst()
-            let key = QueuedVideoResourceKey(sourceIndex: next.sourceIndex, resourceIndex: next.resourceIndex)
-            queuedVideoResourceKeys.remove(key)
-            guard !attemptedAutoResourceKeys.contains(key) else { continue }
-            attemptedAutoResourceKeys.insert(key)
-            startPlaybackAttempt(
-                sourceIndex: next.sourceIndex,
-                resourceIndex: next.resourceIndex,
-                resource: next.resource,
-                isUserInitiated: false
+        while let first = queuedVideoResources.first {
+            let firstKey = QueuedVideoResourceKey(
+                sourceIndex: first.sourceIndex,
+                resourceIndex: first.resourceIndex
             )
+            if attemptedAutoResourceKeys.contains(firstKey) {
+                queuedVideoResources.removeFirst()
+                queuedVideoResourceKeys.remove(firstKey)
+                continue
+            }
+            break
+        }
+
+        guard let next = queuedVideoResources.first else {
+            cancelPrioritySourceWaitTimer()
             return
+        }
+
+        guard Self.shouldStartQueuedAutoPlayback(
+            candidateSourceIndex: next.sourceIndex,
+            loadingSourceIndices: sourcePanelModel.loadingSourceIndices,
+            hasPriorityWaitTimedOut: hasPriorityWaitTimedOut
+        ) else {
+            startPrioritySourceWaitTimerIfNeeded()
+            return
+        }
+
+        cancelPrioritySourceWaitTimer()
+        queuedVideoResources.removeFirst()
+        let key = QueuedVideoResourceKey(sourceIndex: next.sourceIndex, resourceIndex: next.resourceIndex)
+        queuedVideoResourceKeys.remove(key)
+        attemptedAutoResourceKeys.insert(key)
+        activeAutoAttemptResource = next
+        startPlaybackAttempt(
+            sourceIndex: next.sourceIndex,
+            resourceIndex: next.resourceIndex,
+            resource: next.resource,
+            isUserInitiated: false
+        )
+    }
+
+    private func sortQueuedVideoResources() {
+        queuedVideoResources.sort { lhs, rhs in
+            if lhs.sourceIndex != rhs.sourceIndex {
+                return lhs.sourceIndex < rhs.sourceIndex
+            }
+            return lhs.resourceIndex < rhs.resourceIndex
         }
     }
 
@@ -603,15 +750,10 @@ struct AnimePlayerContainerView: View {
             )
             queuedVideoResourceKeys.insert(key)
         }
-        queuedVideoResources.sort { lhs, rhs in
-            if lhs.sourceIndex != rhs.sourceIndex {
-                return lhs.sourceIndex < rhs.sourceIndex
-            }
-            return lhs.resourceIndex < rhs.resourceIndex
-        }
+        sortQueuedVideoResources()
     }
 
-    private func onSwitch(resource: VideoResource, isUserInitiated: Bool){
+    private func onSwitch(resource: VideoResource, isUserInitiated: Bool, attemptID: Int){
         playbackTask = Task { @MainActor in
             let validCurrentTime = validatedPlaybackPosition(from: player.currentTime())
             let resumeTime = Self.resolveResumePosition(
@@ -624,9 +766,12 @@ struct AnimePlayerContainerView: View {
                 lastPlaybackPosition = resumeTime
             }
             mediaResolver.cancelResolve()
+            lastDebugBytesTransferred = 0
             print("解析地址: \(resource.url)")
             let playerItem: AVPlayerItem
             if let directURL = resource.directPlayURL {
+                LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+                currentPlaybackURL = directURL.absoluteString
                 print("🎬 本地媒体源直连播放 URL: \(directURL)")
                 if resource.directHeaders.isEmpty {
                     playerItem = AVPlayerItem(url: directURL)
@@ -639,7 +784,9 @@ struct AnimePlayerContainerView: View {
                 }
             } else {
                 guard let matchConfig = resource.matchConfig else {
+                    guard attemptID == activePlaybackAttemptID else { return }
                     isAttemptingPlayback = false
+                    activeAutoAttemptResource = nil
                     sourcePanelModel.markPendingSelectionResolveFailed()
                     if !isUserInitiated {
                         attemptNextQueuedResourceIfNeeded()
@@ -649,15 +796,17 @@ struct AnimePlayerContainerView: View {
                 var link: ExtractionResult
                 do {
                     link = try await mediaResolver.resolve(pageUrl: resource.url, config: matchConfig)
+                    guard !Task.isCancelled, attemptID == activePlaybackAttemptID else { return }
                     print("🎉 最终 m3u8 直链: \(link.m3u8Url)")
                     print("📋 请求头: \(link.headers)")
                     print("🍪 Cookies: \(link.cookieString)")
                 } catch {
-                    if error is CancellationError {
+                    if error is CancellationError || Task.isCancelled || attemptID != activePlaybackAttemptID {
                         return
                     }
                     print("❌ 解析失败或超时: \(error.localizedDescription)")
                     isAttemptingPlayback = false
+                    activeAutoAttemptResource = nil
                     sourcePanelModel.markPendingSelectionResolveFailed()
                     if !isUserInitiated {
                         attemptNextQueuedResourceIfNeeded()
@@ -665,10 +814,13 @@ struct AnimePlayerContainerView: View {
                     return
                 }
 
+                currentPlaybackURL = link.m3u8Url
                 let prepared = await LocalHlsPlaybackPreparer.shared.prepare(url: link.m3u8Url, headers: link.headers)
+                guard !Task.isCancelled, attemptID == activePlaybackAttemptID else { return }
                 print("🎬 播放目标 URL: \(prepared.playUrl)")
                 playerItem = AVPlayerItem(url: prepared.playUrl)
             }
+            guard !Task.isCancelled, attemptID == activePlaybackAttemptID else { return }
             playerItem.externalMetadata = createMetadata()
             var didHandleReadyToPlay = false
             
@@ -676,6 +828,7 @@ struct AnimePlayerContainerView: View {
             statusObservation = playerItem.observe(\.status, options: [.new, .initial]) { item, _ in
                 // 因为是异步回调，确保在主线程打印和处理
                 DispatchQueue.main.async {
+                    guard attemptID == activePlaybackAttemptID else { return }
                     if item.status == .failed {
                         print("❌ 播放失败: \(String(describing: item.error?.localizedDescription))")
                         if let error = item.error as NSError? {
@@ -683,6 +836,7 @@ struct AnimePlayerContainerView: View {
                         }
                         text = "播放失败"
                         isAttemptingPlayback = false
+                        activeAutoAttemptResource = nil
                         isApplyingResumeSeek = false
                         sourcePanelModel.markPendingSelectionPlaybackFailed()
                         if !isUserInitiated {
@@ -694,6 +848,8 @@ struct AnimePlayerContainerView: View {
                         print("✅ 准备就绪，可以播放")
                         isLoading = false
                         isAttemptingPlayback = false
+                        activeAutoAttemptResource = nil
+                        cancelPrioritySourceWaitTimer()
                         hasResolvedAutoPlayback = true
                         sourcePanelModel.confirmPendingSelection()
                         isSourcePanelPresented = false
@@ -885,9 +1041,25 @@ struct AnimePlayerContainerView: View {
                         sources: videoSources,
                         onSourceSelected: handleUserSelectedResource
                     )
+                    if !resources.isEmpty,
+                       Self.shouldPreemptAutoPlayback(
+                           activeSourceIndex: activeAutoAttemptResource?.sourceIndex,
+                           incomingSourceIndex: index,
+                           isAttemptingPlayback: isAttemptingPlayback,
+                           hasResolvedAutoPlayback: hasResolvedAutoPlayback,
+                           hasUserSelectedSource: hasUserSelectedSource
+                       ) {
+                        preemptCurrentAutoPlaybackAttempt()
+                    }
                     attemptNextQueuedResourceIfNeeded()
                 }
             }
+        }
+
+        if !Task.isCancelled {
+            sourcePanelModel.setLoadingSources([])
+            cancelPrioritySourceWaitTimer()
+            attemptNextQueuedResourceIfNeeded()
         }
 
         return nil
@@ -949,12 +1121,12 @@ struct AnimePlayerContainerView: View {
             currentBgmUserID = profile?.effectiveBgmUserID
             playbackCompletionThreshold = try await AniTVDatabase.playbackCompletionThreshold(in: database)
             skipOPEDMode = try await AniTVDatabase.skipOPEDMode(in: database)
-            fallbackOPSkipSeconds = try await AniTVDatabase.fallbackOPSkipSeconds(in: database)
+            skipOPEDEndOffset = try await AniTVDatabase.skipOPEDEndOffset(in: database)
         } catch {
             currentBgmUserID = nil
             playbackCompletionThreshold = AniTVDatabase.defaultPlaybackCompletionThreshold
             skipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
-            fallbackOPSkipSeconds = AniTVDatabase.defaultFallbackOPSkipSeconds
+            skipOPEDEndOffset = AniTVDatabase.defaultSkipOPEDEndOffset
             print("Failed to load playback persistence context: \(error)")
         }
         evaluateSkipDecisionNow()
@@ -1067,12 +1239,12 @@ struct AnimePlayerContainerView: View {
             duration: durationSeconds,
             plan: episodeSkipPlan,
             mode: skipOPEDMode,
-            fallbackOPSkipSeconds: fallbackOPSkipSeconds,
             hasNextEpisode: hasNextEpisode,
             skippedKinds: skippedSegmentKinds,
             cancelledKinds: cancelledSegmentKinds,
             aniSkipResolvedPlaybackTime: aniSkipResolvedPlaybackTime,
-            hasAniSkipResolvedOrTimedOut: isAniSkipLoadCompleted || hasStartupWaitTimedOut
+            hasAniSkipResolvedOrTimedOut: isAniSkipLoadCompleted || hasStartupWaitTimedOut,
+            endOffset: skipOPEDEndOffset
         )
 
         switch decision {
@@ -1085,11 +1257,15 @@ struct AnimePlayerContainerView: View {
                 activeSkipAction = action
             }
         case .autoSkip(let segment):
-            performAutoSkip(segment: segment, durationSeconds: durationSeconds)
+            performAutoSkip(
+                segment: segment,
+                currentSeconds: currentSeconds,
+                durationSeconds: durationSeconds
+            )
         }
     }
 
-    private func performAutoSkip(segment: SkipSegment, durationSeconds: Double) {
+    private func performAutoSkip(segment: SkipSegment, currentSeconds: Double, durationSeconds: Double) {
         skippedSegmentKinds.insert(segment.kind)
         activeSkipAction = nil
 
@@ -1097,27 +1273,39 @@ struct AnimePlayerContainerView: View {
            durationSeconds > 0,
            segment.endTime >= durationSeconds - 10,
            let nextEpisode {
-            showSkipToast("已自动跳过片尾，即将播放下一集")
+            clearUndoSkipAction()
             finalizePlaybackProgress(trigger: "skip_ed_auto", shouldSyncCompletionToBangumi: true)
             onSelectEpisode?(nextEpisode)
             return
         }
 
-        let clampedTarget = durationSeconds > 0
-            ? min(segment.endTime, max(0, durationSeconds - 1))
-            : segment.endTime
-        seekToSeconds(clampedTarget)
-        showSkipToast(segment.kind == .op ? "已自动跳过片头" : "已自动跳过片尾")
+        let targetSeconds = SkipDecisionEngine.resolvedSkipTargetSeconds(
+            for: segment,
+            endOffset: skipOPEDEndOffset,
+            duration: durationSeconds
+        )
+        seekToSeconds(targetSeconds)
+        showPostAutoSkipUndoAction(for: segment, returnToSeconds: currentSeconds)
     }
 
     private func handlePerformSkipAction(_ action: PlayerSkipContextualAction) {
-        if action.isCancelSkip {
+        if action.isUndoAutoSkip {
+            clearUndoSkipAction()
             cancelledSegmentKinds.insert(action.kind)
-            activeSkipAction = nil
-            showSkipToast(action.kind == .op ? "已取消自动跳过片头" : "已取消自动跳过片尾")
+            skippedSegmentKinds.insert(action.kind)
+            if let returnSeconds = action.targetSeconds {
+                seekToSeconds(returnSeconds)
+            }
             return
         }
 
+        if action.isCancelSkip {
+            cancelledSegmentKinds.insert(action.kind)
+            activeSkipAction = nil
+            return
+        }
+
+        clearUndoSkipAction()
         skippedSegmentKinds.insert(action.kind)
         activeSkipAction = nil
 
@@ -1133,79 +1321,28 @@ struct AnimePlayerContainerView: View {
                 ? min(targetSeconds, max(0, durationSeconds - 1))
                 : targetSeconds
             seekToSeconds(clamped)
-            showSkipToast(action.kind == .op ? "已跳过片头" : "已跳过片尾")
-        } else if action.kind == .op {
-            handleManualFallbackSkipOP()
         }
     }
 
-    private func handleManualFallbackSkipOP() {
-        guard let currentTime = validatedPlaybackPosition(from: player.currentTime()) else { return }
-        let durationSeconds = Double(resolvedDurationSeconds())
-        let rawTarget = currentTime.seconds + Double(fallbackOPSkipSeconds)
-        let target = durationSeconds > 0
-            ? min(rawTarget, max(currentTime.seconds, durationSeconds - 5))
-            : rawTarget
-        skippedSegmentKinds.insert(.op)
-        activeSkipAction = nil
-        seekToSeconds(target)
-        showSkipToast("已跳过片头 (+\(fallbackOPSkipSeconds)秒)")
+    private func clearUndoSkipAction() {
+        undoSkipTask?.cancel()
+        undoSkipTask = nil
+        undoSkipAction = nil
     }
 
-    private func handleRememberCurrentAsOPEnd() {
-        guard let currentTime = validatedPlaybackPosition(from: player.currentTime()) else { return }
-        let opEnd = currentTime.seconds
-        guard opEnd >= 10 else {
-            showSkipToast("当前位置过短，无法记录为片头结束")
-            return
-        }
-
-        let subjectID = episodeInfo.subjectId
-        let existingED = episodeSkipPlan.ed
-        let pref = SubjectSkipPreference(
-            subjectID: subjectID,
-            opStart: 0,
-            opEnd: opEnd,
-            edStart: existingED?.source == .custom ? existingED?.startTime : nil,
-            edEnd: existingED?.source == .custom ? existingED?.endTime : nil
+    private func showPostAutoSkipUndoAction(for segment: SkipSegment, returnToSeconds: Double) {
+        clearUndoSkipAction()
+        undoSkipAction = SkipDecisionEngine.makeUndoAutoSkipAction(
+            for: segment,
+            returnToSeconds: returnToSeconds
         )
-        Task {
-            try? await AniTVDatabase.upsertSubjectSkipPreference(pref, in: database)
-            await MainActor.run {
-                episodeSkipPlan = EpisodeSkipPlan(
-                    op: SkipSegment(kind: .op, startTime: 0, endTime: opEnd, source: .custom),
-                    ed: episodeSkipPlan.ed
-                )
-                skippedSegmentKinds.insert(.op)
-                activeSkipAction = nil
-                showSkipToast("已记住本番片头结束：\(formattedTimestamp(opEnd))")
-            }
+        let undoNanoseconds = UInt64(SkipDecisionEngine.postAutoSkipUndoDurationSeconds * 1_000_000_000)
+        undoSkipTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: undoNanoseconds)
+            guard !Task.isCancelled else { return }
+            undoSkipTask = nil
+            undoSkipAction = nil
         }
-    }
-
-    private func handleClearCustomSkipPreference() {
-        let subjectID = episodeInfo.subjectId
-        Task {
-            try? await AniTVDatabase.deleteSubjectSkipPreference(forSubjectID: subjectID, in: database)
-            await MainActor.run {
-                skippedSegmentKinds.remove(.op)
-                cancelledSegmentKinds.remove(.op)
-                showSkipToast("已清除本番片头记忆")
-                loadSkipPlan()
-            }
-        }
-    }
-
-    private func handleChangeSkipOPEDMode(_ mode: SkipOPEDMode) {
-        skipOPEDMode = mode
-        if mode == .off {
-            activeSkipAction = nil
-        }
-        Task {
-            try? await AniTVDatabase.setSkipOPEDMode(mode, in: database)
-        }
-        evaluateSkipDecisionNow()
-        showSkipToast("跳过 OP/ED：\(mode.displayTitle)")
     }
 
     private func seekToSeconds(_ seconds: Double) {
@@ -1214,27 +1351,6 @@ struct AnimePlayerContainerView: View {
         player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             player.play()
         }
-    }
-
-    private func showSkipToast(_ message: String) {
-        skipToastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) {
-            skipToastMessage = message
-        }
-        skipToastTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.25)) {
-                skipToastMessage = nil
-            }
-        }
-    }
-
-    private func formattedTimestamp(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%02d:%02d", mins, secs)
     }
 
     private func configurePlaybackProgressTracking() {
@@ -1394,10 +1510,13 @@ struct AnimePlayerContainerView: View {
                 
                 if let ep = matchedEpisode {
                     print("[DanDanPlay] Found episode \(ep.episodeId) for \(candidateStrings) in bgmId \(episodeInfo.subjectId)")
-                    let provider = DanDanPlayDanmuProvider(episodeId: ep.episodeId, airDateString: ep.airDate) { success in
+                    let provider = DanDanPlayDanmuProvider(episodeId: ep.episodeId, airDateString: ep.airDate) { success, count in
                         DispatchQueue.main.async {
-                            if !success {
+                            if success {
+                                self.danmakuDebugStatus = .loaded(count)
+                            } else {
                                 self.isDanmakuAvailable = false
+                                self.danmakuDebugStatus = .loadFailed
                             }
                             self.markDanmakuLoadCompleted()
                         }
@@ -1413,6 +1532,7 @@ struct AnimePlayerContainerView: View {
                     print("[DanDanPlay] Could not find episode matching \(candidateStrings) in bgmId \(episodeInfo.subjectId)")
                     await MainActor.run {
                         self.isDanmakuAvailable = false
+                        self.danmakuDebugStatus = .matchMissed
                         self.markDanmakuLoadCompleted()
                     }
                 }
@@ -1421,6 +1541,7 @@ struct AnimePlayerContainerView: View {
                 print("[DanDanPlay] Failed to get bangumi details for bgmId \(episodeInfo.subjectId): \(error)")
                 await MainActor.run {
                     self.isDanmakuAvailable = false
+                    self.danmakuDebugStatus = .loadFailed
                     self.markDanmakuLoadCompleted()
                 }
             }
