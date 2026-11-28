@@ -9,10 +9,12 @@ import Foundation
 import GRDB
 import SQLiteData
 
-enum SkipOPEDMode: String, CaseIterable, Sendable {
+enum SkipOPEDMode: String, CaseIterable, Identifiable, Sendable {
     case prompt = "prompt"
     case auto = "auto"
     case off = "off"
+
+    var id: String { rawValue }
 
     var displayTitle: String {
         switch self {

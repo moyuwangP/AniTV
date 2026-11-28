@@ -128,12 +128,14 @@ struct SidebarContentView: View {
                     }
                 }
                 .sidebarRowSpacing(12)
+                .disabled(router.isSidebarRevealLocked)
                 .focused($isSidebarFocused)
                 .focusScope(sidebarFocusScope)
             } detail: {
                 SidebarDetailView(
                     selectedCategory: selectedCategory,
                     columnVisibility: sidebarColumnVisibility,
+                    isSidebarRevealLocked: $router.isSidebarRevealLocked,
                     homeContinueWatchingRefreshToken: homeContinueWatchingRefreshToken,
                     openAnimeDetail: router.showAnimeDetail,
                     openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
@@ -227,9 +229,13 @@ struct SidebarContentView: View {
 
     private var sidebarColumnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
-            get: { router.columnVisibility },
+            get: { router.isSidebarRevealLocked ? .detailOnly : router.columnVisibility },
             set: { newValue in
-                router.columnVisibility = newValue
+                if router.isSidebarRevealLocked {
+                    router.columnVisibility = .detailOnly
+                } else {
+                    router.columnVisibility = newValue
+                }
             }
         )
     }
@@ -480,6 +486,7 @@ private struct AnimeDetailScreen: View {
 private struct SidebarDetailView: View {
     @Binding var selectedCategory: NavigationCategory?
     @Binding var columnVisibility: NavigationSplitViewVisibility
+    @Binding var isSidebarRevealLocked: Bool
     let homeContinueWatchingRefreshToken: Int
     let openAnimeDetail: (Int) -> Void
     let openEpisodePlayer: ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void
@@ -512,7 +519,10 @@ private struct SidebarDetailView: View {
                     openAnimeDetail: openAnimeDetail
                 )
             case .settings:
-                SettingsView(columnVisibility: $columnVisibility)
+                SettingsView(
+                    columnVisibility: $columnVisibility,
+                    isSidebarRevealLocked: $isSidebarRevealLocked
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

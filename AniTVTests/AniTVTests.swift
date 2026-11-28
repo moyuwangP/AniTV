@@ -1448,4 +1448,56 @@ final class AniTVTests: XCTestCase {
         """
         XCTAssertEqual(snapshot.formattedReport, expectedReport)
     }
+
+    func testLocalMediaSourceUpdateAndSettingsNormalization() async throws {
+        let database = try AniTVDatabase.makeDefaultDatabase()
+        let created = try await AniTVDatabase.insertLocalMediaSource(
+            name: "初始 Emby",
+            kind: .emby,
+            baseURL: "http://192.168.1.10:8096",
+            apiKey: "initial-key",
+            isEnabled: false,
+            in: database
+        )
+        defer {
+            Task {
+                try? await AniTVDatabase.deleteLocalMediaSource(id: created.id, in: database)
+            }
+        }
+
+        let updated = try await AniTVDatabase.updateLocalMediaSource(
+            id: created.id,
+            name: "  客厅 Emby  ",
+            kind: .emby,
+            baseURL: "  http://192.168.1.20:8096  ",
+            apiKey: "  updated-key  ",
+            in: database
+        )
+        XCTAssertEqual(updated.id, created.id)
+        XCTAssertEqual(updated.name, "客厅 Emby")
+        XCTAssertEqual(updated.kind, .emby)
+        XCTAssertEqual(updated.baseURL, "http://192.168.1.20:8096")
+        XCTAssertEqual(updated.apiKey, "updated-key")
+        XCTAssertFalse(updated.isEnabled)
+
+        let allSources = try await AniTVDatabase.fetchLocalMediaSources(enabledOnly: false, in: database)
+        XCTAssertTrue(allSources.contains(where: {
+            $0.id == created.id &&
+            $0.name == "客厅 Emby" &&
+            $0.baseURL == "http://192.168.1.20:8096" &&
+            $0.apiKey == "updated-key" &&
+            !$0.isEnabled
+        }))
+
+        XCTAssertEqual(SettingsValueNormalizer.normalizedCompletionThreshold(0.8501), 0.85, accuracy: 0.0001)
+        XCTAssertEqual(SettingsValueNormalizer.normalizedCompletionThreshold(0.5), 0.9, accuracy: 0.0001)
+        XCTAssertEqual(SettingsValueNormalizer.normalizedDanmakuDisplayArea(0.1252), 0.125, accuracy: 0.0001)
+        XCTAssertEqual(SettingsValueNormalizer.normalizedDanmakuDisplayArea(0.33), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(SettingsValueNormalizer.normalizedSearchConcurrency(8), 8)
+        XCTAssertEqual(SettingsValueNormalizer.normalizedSearchConcurrency(99), 5)
+        XCTAssertFalse(SettingsValueNormalizer.canSaveLocalMediaSource(name: "  ", baseURL: "http://127.0.0.1"))
+        XCTAssertFalse(SettingsValueNormalizer.canSaveLocalMediaSource(name: "NAS", baseURL: "\n"))
+        XCTAssertTrue(SettingsValueNormalizer.canSaveLocalMediaSource(name: "NAS", baseURL: "http://127.0.0.1"))
+        XCTAssertEqual(SkipOPEDMode.allCases.map(\.id), ["prompt", "auto", "off"])
+    }
 }

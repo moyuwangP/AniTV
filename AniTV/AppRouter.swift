@@ -25,6 +25,7 @@ struct EpisodePlayerRoute: Hashable {
 final class AppRouter: ObservableObject {
     @Published var selectedCategory: NavigationCategory = .home
     @Published var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    @Published var isSidebarRevealLocked: Bool = false
     @Published var path: [AppRoute] = []
     @Published var playerDismissRefreshToken = 0
 

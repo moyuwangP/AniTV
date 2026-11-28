@@ -149,6 +149,67 @@ extension AniTVDatabase {
         }
     }
 
+    nonisolated static func updateLocalMediaSource(
+        id: Int,
+        name: String,
+        kind: LocalMediaSourceKind,
+        baseURL: String,
+        username: String = "",
+        password: String = "",
+        apiKey: String = "",
+        in database: any DatabaseWriter
+    ) async throws -> LocalMediaSourceConfig {
+        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return try await database.write { db in
+            try db.execute(
+                sql: """
+                UPDATE "local_media_sources"
+                SET "name" = ?,
+                    "kind" = ?,
+                    "base_url" = ?,
+                    "username" = ?,
+                    "password" = ?,
+                    "api_key" = ?,
+                    "updated_at" = CURRENT_TIMESTAMP
+                WHERE "id" = ?
+                """,
+                arguments: [
+                    normalizedName,
+                    kind.rawValue,
+                    normalizedURL,
+                    normalizedUser,
+                    password,
+                    normalizedKey,
+                    id
+                ]
+            )
+            let enabledInt = try Int.fetchOne(
+                db,
+                sql: """
+                SELECT "enabled"
+                FROM "local_media_sources"
+                WHERE "id" = ?
+                """,
+                arguments: [id]
+            ) ?? 1
+
+            return LocalMediaSourceConfig(
+                id: id,
+                name: normalizedName,
+                kind: kind,
+                baseURL: normalizedURL,
+                username: normalizedUser,
+                password: password,
+                apiKey: normalizedKey,
+                isEnabled: enabledInt != 0
+            )
+        }
+    }
+
     nonisolated static func setLocalMediaSourceEnabled(
         id: Int,
         isEnabled: Bool,

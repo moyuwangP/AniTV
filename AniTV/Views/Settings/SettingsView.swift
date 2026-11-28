@@ -20,7 +20,15 @@ enum SettingsSubpage: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    private enum LocalSourceRoute: Equatable {
+        case list
+        case selectServerType
+        case manageSource(Int)
+        case configure(kind: LocalMediaSourceKind, editingSource: LocalMediaSourceConfig?)
+    }
+
     @Binding var columnVisibility: NavigationSplitViewVisibility
+    @Binding var isSidebarRevealLocked: Bool
     @EnvironmentObject private var bangumiOAuthManager: BangumiOAuthManager
     @Dependency(\.defaultDatabase) private var database
     @Namespace private var rightListFocusScope
@@ -29,9 +37,14 @@ struct SettingsView: View {
 
     // Left panel illustration opacity constant (75%)
     private static let leftIllustrationOpacity: Double = 0.75
+    private static let localSourceDisplayOrder: [LocalMediaSourceKind] = [.webdav, .jellyfin, .emby]
 
-    init(columnVisibility: Binding<NavigationSplitViewVisibility> = .constant(.detailOnly)) {
+    init(
+        columnVisibility: Binding<NavigationSplitViewVisibility> = .constant(.detailOnly),
+        isSidebarRevealLocked: Binding<Bool> = .constant(false)
+    ) {
         self._columnVisibility = columnVisibility
+        self._isSidebarRevealLocked = isSidebarRevealLocked
     }
 
     @State private var selectedSubpage: SettingsSubpage? = nil
@@ -62,21 +75,35 @@ struct SettingsView: View {
     @State private var nsfwDisplayMode: NSFWDisplayMode = .off
     @State private var orderedMediaSourceNames: [String] = []
     @State private var editingOrderSourceName: String? = nil
-    @State private var isManagingLocalSources: Bool = false
+    @State private var localSourceRoute: LocalSourceRoute? = nil
     @State private var localMediaSources: [LocalMediaSourceConfig] = []
-    @State private var showingAddLocalSourceSheet: Bool = false
-    @State private var selectedLocalSourceForAction: LocalMediaSourceConfig? = nil
+    @State private var draftLocalSourceName: String = ""
+    @State private var draftLocalSourceBaseURL: String = ""
+    @State private var draftLocalSourceUsername: String = ""
+    @State private var draftLocalSourcePassword: String = ""
+    @State private var draftLocalSourceApiKey: String = ""
+    @State private var draftLocalSourceStatusMessage: String? = nil
+    @State private var isTestingLocalSource: Bool = false
     @State private var localSourceStatusMessage: String? = nil
+    @State private var sourcePendingDeletion: LocalMediaSourceConfig? = nil
     @State private var isRefreshingSubscription: Bool = false
-    @State private var subscriptionRefreshStatus: String? = nil
+    private enum SourceOrderMenuAction: Hashable {
+        case moveToTop
+        case editOrder
+        case cancel
+    }
 
-    private static let danmakuAreaOptions: [(title: String, value: Double)] = [
-        ("全屏", 1.0),
-        ("3/4", 0.75),
-        ("1/2", 0.5),
-        ("1/4", 0.25),
-        ("1/8", 0.125)
-    ]
+    @State private var subscriptionRefreshStatus: String? = nil
+    @State private var sourceOrderMenuTarget: String? = nil
+    @State private var isSourceOrderMenuInteractive: Bool = false
+    @FocusState private var focusedOrderMenuAction: SourceOrderMenuAction?
+    @Namespace private var sourceOrderMenuFocusScope
+    @State private var sourceOrderScrollTarget: String? = nil
+    @State private var sourceOrderScrollToken: Int = 0
+    @State private var activeDropdown: SettingsDropdownPresentation? = nil
+    @State private var dropdownReturnFocusID: String? = nil
+    @FocusState private var focusedDropdownOptionIndex: Int?
+    @Namespace private var dropdownFocusScope
 
     private enum BangumiOAuthConfig {
         static let clientID = AppConfig.bangumiOAuthClientID
@@ -88,10 +115,18 @@ struct SettingsView: View {
         if isConfiguringDanmakuServer {
             return "弹幕服务"
         }
-        if isManagingLocalSources {
+        switch localSourceRoute {
+        case .list:
             return "本地媒体源"
+        case .selectServerType:
+            return "添加本地媒体源"
+        case .manageSource(let sourceID):
+            return localMediaSources.first(where: { $0.id == sourceID })?.name ?? "本地媒体源"
+        case .configure(let kind, let editingSource):
+            return editingSource == nil ? "添加 \(kind.displayName)" : "修改 \(kind.displayName)"
+        case nil:
+            return selectedSubpage?.rawValue ?? "设置"
         }
-        return selectedSubpage?.rawValue ?? "设置"
     }
 
     private func defaultFocusItem(for subpage: SettingsSubpage) -> String {
@@ -109,31 +144,65 @@ struct SettingsView: View {
         }
     }
 
+    private var isSettingsOverlayPresented: Bool {
+        sourceOrderMenuTarget != nil || activeDropdown != nil
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Header Title
-            headerView
+        ZStack {
+            VStack(spacing: 0) {
+                // Header Title
+                headerView
 
-            HStack(alignment: .top, spacing: 60) {
-                // Left Panel
-                leftPanelView
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(alignment: .top, spacing: 60) {
+                    // Left Panel
+                    leftPanelView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Right Panel
-                rightPanelView
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Right Panel
+                    rightPanelView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.horizontal, 60)
+                .padding(.top, 20)
+                .padding(.bottom, 60)
             }
-            .padding(.horizontal, 60)
-            .padding(.top, 20)
-            .padding(.bottom, 60)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+            .environment(\.presentSettingsDropdown) { presentation in
+                openDropdown(presentation)
+            }
+            .disabled(isSourceOrderMenuInteractive || activeDropdown != nil)
+
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .environment(\.colorScheme, .dark)
+                .overlay(Color.black.opacity(0.35))
+                .ignoresSafeArea()
+                .opacity(isSettingsOverlayPresented ? 1 : 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .animation(.easeOut(duration: 0.18), value: isSettingsOverlayPresented)
+                .zIndex(90)
+
+            if let targetSourceName = sourceOrderMenuTarget {
+                sourceOrderActionOverlay(for: targetSourceName)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    .zIndex(100)
+            }
+
+            if let dropdown = activeDropdown {
+                dropdownPickerOverlay(for: dropdown)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    .zIndex(110)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-//        .background(
-//            Color.black.opacity(0.2)
-//        )
-        .ignoresSafeArea()
+        .toolbar(editingOrderSourceName != nil ? .hidden : .automatic, for: .navigationBar)
         .task {
             await loadSettings()
+        }
+        .onDisappear {
+            isSidebarRevealLocked = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .userProfileDidChange)) { _ in
             Task {
@@ -147,102 +216,121 @@ struct SettingsView: View {
             }
         }
         .onExitCommand {
-            if editingOrderSourceName != nil {
+            if activeDropdown != nil {
+                dismissActiveDropdown()
+            } else if let target = sourceOrderMenuTarget {
+                dismissSourceOrderMenu(refocusing: target)
+            } else if editingOrderSourceName != nil {
                 commitMediaSourceOrderEditing()
             } else if isConfiguringDanmakuServer {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     isConfiguringDanmakuServer = false
                 }
-                focusedSubpageItem = "danmaku_api_config"
-            } else if isManagingLocalSources {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isManagingLocalSources = false
+                restoreSubpageFocus("danmaku_api_config")
+            } else if let route = localSourceRoute {
+                switch route {
+                case .configure(let kind, let editingSource):
+                    draftLocalSourceStatusMessage = nil
+                    if let editingSource {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            localSourceRoute = .manageSource(editingSource.id)
+                        }
+                        restoreSubpageFocus("local_source_action_edit")
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            localSourceRoute = .selectServerType
+                        }
+                        restoreSubpageFocus("local_source_type_\(kind.rawValue)")
+                    }
+                case .manageSource(let sourceID):
+                    localSourceStatusMessage = nil
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        localSourceRoute = .list
+                    }
+                    restoreSubpageFocus("local_source_\(sourceID)")
+                case .selectServerType:
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        localSourceRoute = .list
+                    }
+                    restoreSubpageFocus("local_source_add")
+                case .list:
+                    localSourceStatusMessage = nil
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        localSourceRoute = nil
+                    }
+                    restoreSubpageFocus("datasource_local_sources")
                 }
-                focusedSubpageItem = "datasource_local_sources"
             } else if selectedSubpage != nil {
                 let target = lastSelectedSubpage ?? .profile
                 focusedSubpageItem = nil
                 withAnimation(.easeInOut(duration: 0.28)) {
                     selectedSubpage = nil
                 }
-                focusedMainMenuSubpage = target
+                restoreMainMenuFocus(target)
             } else {
                 withAnimation(.easeInOut(duration: 0.28)) {
                     columnVisibility = .all
                 }
             }
         }
+        .onChange(of: editingOrderSourceName) { _, newSourceName in
+            let shouldLock = (newSourceName != nil || isSourceOrderMenuInteractive || activeDropdown != nil)
+            isSidebarRevealLocked = shouldLock
+            if shouldLock {
+                columnVisibility = .detailOnly
+            }
+        }
+        .onChange(of: columnVisibility) { _, newVisibility in
+            if let editingOrderSourceName, newVisibility != .detailOnly {
+                columnVisibility = .detailOnly
+                focusedSubpageItem = sourceOrderFocusID(for: editingOrderSourceName)
+            }
+        }
         .onChange(of: selectedSubpage) { _, newSubpage in
             editingOrderSourceName = nil
+            sourceOrderMenuTarget = nil
+            isSourceOrderMenuInteractive = false
+            focusedOrderMenuAction = nil
+            activeDropdown = nil
+            dropdownReturnFocusID = nil
+            focusedDropdownOptionIndex = nil
+            isSidebarRevealLocked = false
             isConfiguringDanmakuServer = false
-            isManagingLocalSources = false
+            localSourceRoute = nil
+            localSourceStatusMessage = nil
+            draftLocalSourceStatusMessage = nil
             if let newSubpage {
                 focusedMainMenuSubpage = nil
-                focusedSubpageItem = defaultFocusItem(for: newSubpage)
+                restoreSubpageFocus(defaultFocusItem(for: newSubpage))
             }
         }
-        .sheet(isPresented: $showingAddLocalSourceSheet) {
-            AddLocalMediaSourceSheet { newSource in
-                Task {
-                    _ = try? await AniTVDatabase.insertLocalMediaSource(
-                        name: newSource.name,
-                        kind: newSource.kind,
-                        baseURL: newSource.baseURL,
-                        username: newSource.username,
-                        password: newSource.password,
-                        apiKey: newSource.apiKey,
-                        isEnabled: true,
-                        in: database
-                    )
-                    await loadSettings()
-                    showingAddLocalSourceSheet = false
-                }
-            } onCancel: {
-                showingAddLocalSourceSheet = false
-            }
-        }
-        .confirmationDialog(
-            selectedLocalSourceForAction?.name ?? "本地媒体源",
+        .alert(
+            "删除本地媒体源",
             isPresented: Binding(
-                get: { selectedLocalSourceForAction != nil },
-                set: { if !$0 { selectedLocalSourceForAction = nil } }
-            ),
-            titleVisibility: .visible
+                get: { sourcePendingDeletion != nil },
+                set: { if !$0 { sourcePendingDeletion = nil } }
+            )
         ) {
-            if let source = selectedLocalSourceForAction {
-                Button("测试连接") {
-                    Task {
-                        localSourceStatusMessage = "正在测试「\(source.name)」…"
-                        let result = await LocalMediaServerClient.shared.testConnection(source: source)
-                        switch result {
-                        case .success(let info):
-                            localSourceStatusMessage = "\(source.name)：\(info)"
-                        case .failure(let error):
-                            localSourceStatusMessage = "\(source.name)：\(error.localizedDescription)"
-                        }
-                    }
-                }
-                Button(source.isEnabled ? "停用此源" : "启用此源") {
-                    Task {
-                        try? await AniTVDatabase.setLocalMediaSourceEnabled(
-                            id: source.id,
-                            isEnabled: !source.isEnabled,
-                            in: database
-                        )
-                        await loadSettings()
-                    }
-                }
+            if let source = sourcePendingDeletion {
                 Button("删除", role: .destructive) {
                     Task {
                         try? await AniTVDatabase.deleteLocalMediaSource(id: source.id, in: database)
                         await loadSettings()
+                        sourcePendingDeletion = nil
+                        localSourceStatusMessage = "已删除「\(source.name)」"
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            localSourceRoute = .list
+                        }
+                        restoreSubpageFocus("local_source_add")
                     }
                 }
-                Button("取消", role: .cancel) {}
+                Button("取消", role: .cancel) {
+                    sourcePendingDeletion = nil
+                }
             }
         } message: {
-            if let source = selectedLocalSourceForAction {
-                Text("\(source.kind.displayName) · \(source.baseURL)")
+            if let source = sourcePendingDeletion {
+                Text("确定要删除「\(source.name)」（\(source.kind.displayName)）吗？")
             }
         }
         .fullScreenCover(isPresented: $showingLoginSheet) {
@@ -381,44 +469,42 @@ struct SettingsView: View {
             return "按遥控器上下键调整「\(editingOrderSourceName)」的顺序，按确认键或返回键保存"
         }
         if isConfiguringDanmakuServer {
-            if let danmuApiStatusMessage {
-                return danmuApiStatusMessage
-            }
-            return danmakuServerProvider == .dandanplay
-                ? "使用官方弹弹 play API 与签名鉴权，无需额外配置服务器地址"
-                : "填写自建弹幕服务地址（如 huangxd-/danmu_api），可先测试连接再保存"
+            return danmuApiStatusMessage
         }
-        if isManagingLocalSources {
-            return localSourceStatusMessage ?? "支持连接局域网 WebDAV（如 Alist / NAS）、Emby 与 Jellyfin，播放时直连局域网文件"
+        if let route = localSourceRoute {
+            switch route {
+            case .list:
+                return localSourceStatusMessage
+            case .selectServerType:
+                return nil
+            case .manageSource(let sourceID):
+                if let localSourceStatusMessage {
+                    return localSourceStatusMessage
+                }
+                if let source = localMediaSources.first(where: { $0.id == sourceID }) {
+                    return "\(source.kind.displayName) · \(source.baseURL)"
+                }
+                return nil
+            case .configure:
+                return draftLocalSourceStatusMessage
+            }
         }
         if let item = focusedSubpageItem {
             switch item {
             case "developer_debug":
-                return "开启后，解析 m3u8 时会将后台的 WKWebView 全屏渲染在屏幕上"
+                return "前台渲染解析 m3u8 时的WKWebView"
             case "player_ad_filter":
                 return "自动识别并跳过 m3u8 视频源中插入的切片广告"
-            case "player_skip_oped":
-                return "匹配 AniSkip 精准 OP/ED 区间，自动跳过后提供 10 秒回退按钮；未命中时不触发跳过"
             case "player_skip_oped_end_offset":
-                return "设置跳过 OP/ED 时的目标落点，默认提前 3 秒可避免因区间误差切掉正片开头"
-            case "danmaku_remember_state":
-                return "开启后，播放器将记住弹幕开关状态并在下次播放时恢复"
-            case "danmaku_display_area":
-                return "设置弹幕在屏幕中的最大显示区域，在播放器内调整也会自动保存"
-            case "danmaku_api_config":
-                return "选择使用官方弹弹 play 弹幕或自建第三方弹幕服务器"
-            case "datasource_local_sources":
-                return "添加局域网 WebDAV / Emby / Jellyfin 媒体服务器，播放时直接匹配并直连播放"
+                return "设置跳过 OP/ED 时目标的落点"
             case "datasource_subscription":
-                return subscriptionRefreshStatus ?? "点击立即从远端拉取最新在线数据源配置"
-            case let id where id.hasPrefix("datasource_source_order_"):
-                return "长按确认键可将该视频源移到第一位，或进入上下键排序编辑模式"
+                return subscriptionRefreshStatus
             default:
                 return nil
             }
         }
         if selectedSubpage == .developerOptions {
-            return "开启后，解析 m3u8 时会将后台的 WKWebView 全屏渲染在屏幕上"
+            return "前台渲染解析 m3u8 时的WKWebView"
         }
         return nil
     }
@@ -579,10 +665,10 @@ struct SettingsView: View {
                 Button {
                     lastSelectedSubpage = subpage
                     focusedMainMenuSubpage = nil
-                    focusedSubpageItem = defaultFocusItem(for: subpage)
                     withAnimation(.easeInOut(duration: 0.28)) {
                         selectedSubpage = subpage
                     }
+                    restoreSubpageFocus(defaultFocusItem(for: subpage))
                 } label: {
                     SettingsRowContent {
                         HStack {
@@ -599,6 +685,7 @@ struct SettingsView: View {
                     }
                 }
                 .buttonStyle(CleanButtonStyle())
+                .accessibilityIdentifier("settings_subpage_\(subpage.rawValue)")
                 .focused($focusedMainMenuSubpage, equals: subpage)
             }
         }
@@ -651,8 +738,9 @@ struct SettingsView: View {
                     .foregroundStyle(.white.opacity(0.6))
                     .padding(.top, 10)
 
-                Menu {
-                    Picker("NSFW 内容", selection: Binding(
+                SettingsDropdownRow(
+                    title: "NSFW 内容",
+                    selection: Binding(
                         get: { nsfwDisplayMode },
                         set: { newMode in
                             guard newMode != nsfwDisplayMode else { return }
@@ -661,31 +749,12 @@ struct SettingsView: View {
                                 try? await AniTVDatabase.setNSFWDisplayMode(newMode, in: database)
                             }
                         }
-                    )) {
-                        ForEach(NSFWDisplayMode.allCases) { mode in
-                            Text(mode.displayTitle).tag(mode)
-                        }
-                    }
-                } label: {
-                    SettingsRowContent {
-                        HStack {
-                            Text("NSFW 内容")
-                                .font(.headline.weight(.medium))
-
-                            Spacer()
-
-                            HStack(spacing: 10) {
-                                Text(nsfwDisplayMode.displayTitle)
-                                    .font(.headline.weight(.semibold))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 16, weight: .semibold))
-                            }
-                        }
-                        .padding(.horizontal, 28)
-                        .frame(height: 76)
-                    }
-                }
-                .buttonStyle(CleanButtonStyle())
+                    ),
+                    options: NSFWDisplayMode.allCases.map {
+                        SettingsDropdownOption(title: $0.displayTitle, value: $0)
+                    },
+                    accessibilityIdentifier: "settings_nsfw_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "profile_nsfw_mode")
             } else {
                 Text("账号状态")
@@ -721,21 +790,23 @@ struct SettingsView: View {
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.6))
 
-                SettingsRowButton {
-                    cycleCompletionThreshold()
-                } label: {
-                    HStack {
-                        Text("自动标记为看过")
-                            .font(.headline.weight(.medium))
-
-                        Spacer()
-
-                        Text("\(Int(completionThreshold * 100))%")
-                            .font(.headline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 28)
-                    .frame(height: 76)
-                }
+                SettingsDropdownRow(
+                    title: "自动标记为看过",
+                    selection: Binding(
+                        get: { SettingsValueNormalizer.normalizedCompletionThreshold(completionThreshold) },
+                        set: { newValue in
+                            guard abs(newValue - completionThreshold) >= 0.001 else { return }
+                            completionThreshold = newValue
+                            Task {
+                                try? await AniTVDatabase.setPlaybackCompletionThreshold(newValue, in: database)
+                            }
+                        }
+                    ),
+                    options: SettingsValueNormalizer.completionThresholdOptions.map {
+                        SettingsDropdownOption(title: "\(Int($0 * 100))%", value: $0)
+                    },
+                    accessibilityIdentifier: "settings_completion_threshold_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "player_threshold")
 
                 SettingsRowButton {
@@ -776,38 +847,42 @@ struct SettingsView: View {
                 }
                 .focused($focusedSubpageItem, equals: "player_ad_filter")
 
-                SettingsRowButton {
-                    cycleSkipOPEDMode()
-                } label: {
-                    HStack {
-                        Text("跳过片头片尾")
-                            .font(.headline.weight(.medium))
-
-                        Spacer()
-
-                        Text(skipOPEDMode.displayTitle)
-                            .font(.headline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 28)
-                    .frame(height: 76)
-                }
+                SettingsDropdownRow(
+                    title: "跳过片头片尾",
+                    selection: Binding(
+                        get: { skipOPEDMode },
+                        set: { newValue in
+                            guard newValue != skipOPEDMode else { return }
+                            skipOPEDMode = newValue
+                            Task {
+                                try? await AniTVDatabase.setSkipOPEDMode(newValue, in: database)
+                            }
+                        }
+                    ),
+                    options: SkipOPEDMode.allCases.map {
+                        SettingsDropdownOption(title: $0.displayTitle, value: $0)
+                    },
+                    accessibilityIdentifier: "settings_skip_oped_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "player_skip_oped")
 
-                SettingsRowButton {
-                    cycleSkipOPEDEndOffset()
-                } label: {
-                    HStack {
-                        Text("跳过落点")
-                            .font(.headline.weight(.medium))
-
-                        Spacer()
-
-                        Text(skipOPEDEndOffset.displayTitle)
-                            .font(.headline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 28)
-                    .frame(height: 76)
-                }
+                SettingsDropdownRow(
+                    title: "跳过落点",
+                    selection: Binding(
+                        get: { skipOPEDEndOffset },
+                        set: { newValue in
+                            guard newValue != skipOPEDEndOffset else { return }
+                            skipOPEDEndOffset = newValue
+                            Task {
+                                try? await AniTVDatabase.setSkipOPEDEndOffset(newValue, in: database)
+                            }
+                        }
+                    ),
+                    options: SkipOPEDEndOffset.allCases.map {
+                        SettingsDropdownOption(title: $0.displayTitle, value: $0)
+                    },
+                    accessibilityIdentifier: "settings_skip_oped_offset_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "player_skip_oped_end_offset")
 
                 Text("弹幕")
@@ -835,21 +910,23 @@ struct SettingsView: View {
                 }
                 .focused($focusedSubpageItem, equals: "danmaku_remember_state")
 
-                SettingsRowButton {
-                    cycleDanmakuDisplayArea()
-                } label: {
-                    HStack {
-                        Text("默认弹幕区域")
-                            .font(.headline.weight(.medium))
-
-                        Spacer()
-
-                        Text(danmakuDisplayAreaLabel)
-                            .font(.headline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 28)
-                    .frame(height: 76)
-                }
+                SettingsDropdownRow(
+                    title: "默认弹幕区域",
+                    selection: Binding(
+                        get: { SettingsValueNormalizer.normalizedDanmakuDisplayArea(danmakuDisplayArea) },
+                        set: { newValue in
+                            guard abs(newValue - danmakuDisplayArea) >= 0.001 else { return }
+                            danmakuDisplayArea = newValue
+                            Task {
+                                try? await AniTVDatabase.setDanmakuDisplayArea(newValue, in: database)
+                            }
+                        }
+                    ),
+                    options: SettingsValueNormalizer.danmakuAreaOptions.map {
+                        SettingsDropdownOption(title: $0.title, value: $0.value)
+                    },
+                    accessibilityIdentifier: "settings_danmaku_area_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "danmaku_display_area")
 
                 SettingsRowButton {
@@ -859,7 +936,7 @@ struct SettingsView: View {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         isConfiguringDanmakuServer = true
                     }
-                    focusedSubpageItem = "danmaku_server_provider"
+                    restoreSubpageFocus("danmaku_server_provider")
                 } label: {
                     HStack {
                         Text("弹幕服务")
@@ -880,19 +957,22 @@ struct SettingsView: View {
                     .padding(.horizontal, 28)
                     .frame(height: 76)
                 }
+                .accessibilityIdentifier("danmaku_api_config_button")
                 .focused($focusedSubpageItem, equals: "danmaku_api_config")
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 12)
+            .padding(.vertical, 16)
+            .padding(.horizontal, 24)
             }
+            .scrollClipDisabled()
         }
     }
 
     private var danmakuServerSettingsOptions: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                Menu {
-                    Picker("弹幕源", selection: Binding(
+            VStack(alignment: .leading, spacing: 18) {
+                SettingsDropdownRow(
+                    title: "弹幕源",
+                    selection: Binding(
                         get: { danmakuServerProvider },
                         set: { newProvider in
                             guard newProvider != danmakuServerProvider else { return }
@@ -901,71 +981,39 @@ struct SettingsView: View {
                                 Task {
                                     try? await AniTVDatabase.setDanmakuServerProvider(.dandanplay, in: database)
                                     DanDanPlayCacheManager.shared.clearAllCache()
-                                    danmuApiStatusMessage = "已切换为官方弹弹 play"
+                                    danmuApiStatusMessage = nil
                                 }
                             } else {
                                 danmuApiStatusMessage = nil
                             }
                         }
-                    )) {
-                        ForEach(DanmakuServerProvider.allCases) { provider in
-                            Text(provider.displayTitle).tag(provider)
-                        }
-                    }
-                } label: {
-                    SettingsRowContent {
-                        HStack {
-                            Text("弹幕源")
-                                .font(.headline.weight(.medium))
-
-                            Spacer()
-
-                            HStack(spacing: 10) {
-                                Text(danmakuServerProvider.displayTitle)
-                                    .font(.headline.weight(.semibold))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 16, weight: .semibold))
-                            }
-                        }
-                        .padding(.horizontal, 28)
-                        .frame(height: 76)
-                    }
-                }
-                .buttonStyle(CleanButtonStyle())
+                    ),
+                    options: DanmakuServerProvider.allCases.map {
+                        SettingsDropdownOption(title: $0.displayTitle, value: $0)
+                    },
+                    accessibilityIdentifier: "danmaku_server_provider_dropdown"
+                )
                 .focused($focusedSubpageItem, equals: "danmaku_server_provider")
 
                 if danmakuServerProvider == .custom {
-                    Text("服务器地址")
-                        .font(.body)
-                        .foregroundStyle(.white.opacity(0.6))
-                        .padding(.top, 8)
+                    SettingsFormInputRow(
+                        title: "服务器地址",
+                        placeholder: "例如：https://danmu.example.com",
+                        text: $draftDanmuApiBaseURL,
+                        focusID: "danmaku_server_url",
+                        focusedItem: $focusedSubpageItem,
+                        keyboardType: .URL,
+                        accessibilityIdentifier: "danmaku_server_url_input"
+                    )
 
-                    TextField("例如：https://danmu.example.com", text: $draftDanmuApiBaseURL)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 28)
-                        .frame(height: 72)
-                        .background(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(Color.white.opacity(0.14))
-                        )
-                        .focused($focusedSubpageItem, equals: "danmaku_server_url")
-
-                    Text("Access Token")
-                        .font(.body)
-                        .foregroundStyle(.white.opacity(0.6))
-                        .padding(.top, 4)
-
-                    TextField("可选（若地址已包含 Token 请留空）", text: $draftDanmuApiToken)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 28)
-                        .frame(height: 72)
-                        .background(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(Color.white.opacity(0.14))
-                        )
-                        .focused($focusedSubpageItem, equals: "danmaku_server_token")
+                    SettingsFormInputRow(
+                        title: "Access Token",
+                        placeholder: "可选（若地址已包含 Token 请留空）",
+                        text: $draftDanmuApiToken,
+                        focusID: "danmaku_server_token",
+                        focusedItem: $focusedSubpageItem,
+                        accessibilityIdentifier: "danmaku_server_token_input"
+                    )
 
                     SettingsRowButton {
                         testCustomDanmakuServerConnection()
@@ -991,6 +1039,7 @@ struct SettingsView: View {
                         draftDanmuApiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingDanmuApi
                     )
                     .focused($focusedSubpageItem, equals: "danmaku_server_test")
+                    .padding(.top, 6)
 
                     SettingsRowButton {
                         saveCustomDanmakuServerConfig()
@@ -1011,26 +1060,35 @@ struct SettingsView: View {
                     .focused($focusedSubpageItem, equals: "danmaku_server_save")
                 }
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 12)
+            .padding(.vertical, 16)
+            .padding(.horizontal, 24)
         }
+        .scrollClipDisabled()
+        .defaultFocus($focusedSubpageItem, "danmaku_server_provider", priority: .userInitiated)
     }
 
     // Subpage: Data Source
     @ViewBuilder
     private var dataSourceSettingsOptions: some View {
-        if isManagingLocalSources {
+        switch localSourceRoute {
+        case .list:
             localMediaSourcesOptions
-        } else {
+        case .selectServerType:
+            localMediaSourceTypeSelectionOptions
+        case .manageSource(let sourceID):
+            localMediaSourceManageOptions(sourceID: sourceID)
+        case .configure(let kind, let editingSource):
+            localMediaSourceFormOptions(kind: kind, editingSource: editingSource)
+        case nil:
             ScrollViewReader { scrollProxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         SettingsRowButton {
                             localSourceStatusMessage = nil
                             withAnimation(.easeInOut(duration: 0.25)) {
-                                isManagingLocalSources = true
+                                localSourceRoute = .list
                             }
-                            focusedSubpageItem = "local_source_add"
+                            restoreSubpageFocus("local_source_add")
                         } label: {
                             HStack {
                                 Text("本地媒体源")
@@ -1050,24 +1108,27 @@ struct SettingsView: View {
                             .padding(.horizontal, 28)
                             .frame(height: 76)
                         }
+                        .accessibilityIdentifier("datasource_local_sources_button")
                         .focused($focusedSubpageItem, equals: "datasource_local_sources")
                         .disabled(editingOrderSourceName != nil)
 
-                        SettingsRowButton {
-                            cycleSearchConcurrency()
-                        } label: {
-                            HStack {
-                                Text("播放查询并发数")
-                                    .font(.headline.weight(.medium))
-
-                                Spacer()
-
-                                Text("\(searchConcurrency)")
-                                    .font(.headline.weight(.semibold))
-                            }
-                            .padding(.horizontal, 28)
-                            .frame(height: 76)
-                        }
+                        SettingsDropdownRow(
+                            title: "播放查询并发数",
+                            selection: Binding(
+                                get: { SettingsValueNormalizer.normalizedSearchConcurrency(searchConcurrency) },
+                                set: { newValue in
+                                    guard newValue != searchConcurrency else { return }
+                                    searchConcurrency = newValue
+                                    Task {
+                                        try? await AniTVDatabase.setPlaybackSearchConcurrency(newValue, in: database)
+                                    }
+                                }
+                            ),
+                            options: SettingsValueNormalizer.searchConcurrencyOptions.map {
+                                SettingsDropdownOption(title: "\($0)", value: $0)
+                            },
+                            accessibilityIdentifier: "settings_search_concurrency_dropdown"
+                        )
                         .focused($focusedSubpageItem, equals: "datasource_concurrency")
                         .disabled(editingOrderSourceName != nil)
 
@@ -1126,112 +1187,239 @@ struct SettingsView: View {
                                 let isEditingThisRow = editingOrderSourceName == sourceName
                                 let isAnyRowEditing = editingOrderSourceName != nil
 
-                                SettingsRowButton {
-                                    if isAnyRowEditing {
-                                        commitMediaSourceOrderEditing()
-                                    }
-                                } label: {
-                                    HStack(spacing: 14) {
-                                        Text("\(index + 1)")
-                                            .font(.callout.weight(.bold).monospacedDigit())
-                                            .opacity(0.65)
-                                            .frame(width: 28, alignment: .leading)
-
-                                        Text(sourceName)
-                                            .font(.headline.weight(.medium))
-                                            .lineLimit(1)
-
-                                        Spacer()
-
-                                        if isEditingThisRow {
-                                            HStack(spacing: 8) {
-                                                Text("排序中")
-                                                    .font(.callout.weight(.semibold))
-                                                Image(systemName: "chevron.up.chevron.down")
-                                                    .font(.system(size: 15, weight: .bold))
-                                            }
-                                        } else if index == 0 {
-                                            Text("优先")
-                                                .font(.callout.weight(.semibold))
-                                                .opacity(0.75)
+                                TVSourceOrderRow(
+                                    index: index,
+                                    sourceName: sourceName,
+                                    isEditing: isEditingThisRow,
+                                    isDimmed: isAnyRowEditing && !isEditingThisRow,
+                                    isDisabled: isAnyRowEditing && !isEditingThisRow,
+                                    onSelect: {
+                                        if isAnyRowEditing {
+                                            commitMediaSourceOrderEditing()
+                                        }
+                                    },
+                                    onLongPressBegan: {
+                                        if !isAnyRowEditing {
+                                            openSourceOrderMenuVisual(for: sourceName)
+                                        }
+                                    },
+                                    onLongPressEnded: {
+                                        activateSourceOrderMenuFocus(for: sourceName)
+                                    },
+                                    onMoveDirection: { direction in
+                                        switch direction {
+                                        case .up:
+                                            moveEditingMediaSource(sourceName, delta: -1, scrollProxy: scrollProxy)
+                                        case .down:
+                                            moveEditingMediaSource(sourceName, delta: 1, scrollProxy: scrollProxy)
+                                        case .left, .right:
+                                            focusedSubpageItem = focusID
+                                        @unknown default:
+                                            focusedSubpageItem = focusID
+                                        }
+                                    },
+                                    onFocusChange: { nowFocused in
+                                        if nowFocused, focusedSubpageItem != focusID {
+                                            focusedSubpageItem = focusID
                                         }
                                     }
-                                    .padding(.horizontal, 28)
-                                    .frame(height: 72)
-                                }
-                                .overlay(
-                                    Capsule()
-                                        .stroke(
-                                            isEditingThisRow ? Color.cyan : Color.clear,
-                                            lineWidth: 3
-                                        )
                                 )
-                                .scaleEffect(isEditingThisRow ? 1.03 : 1.0)
-                                .shadow(
-                                    color: isEditingThisRow ? Color.black.opacity(0.45) : .clear,
-                                    radius: isEditingThisRow ? 18 : 0,
-                                    y: isEditingThisRow ? 6 : 0
-                                )
-                                .opacity(isAnyRowEditing && !isEditingThisRow ? 0.42 : 1.0)
-                                .animation(.easeOut(duration: 0.16), value: isEditingThisRow)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 72)
                                 .focused($focusedSubpageItem, equals: focusID)
-                                .disabled(isAnyRowEditing && !isEditingThisRow)
-                                .contextMenu {
-                                    Button {
-                                        moveMediaSourceToTop(sourceName, scrollProxy: scrollProxy)
-                                    } label: {
-                                        Label("移到第一位", systemImage: "arrow.up.to.line")
-                                    }
-
-                                    Button {
-                                        beginEditingMediaSourceOrder(sourceName, scrollProxy: scrollProxy)
-                                    } label: {
-                                        Label("编辑顺序", systemImage: "arrow.up.arrow.down")
-                                    }
-                                }
-                                .onMoveCommand(perform: isEditingThisRow ? { direction in
-                                    switch direction {
-                                    case .up:
-                                        moveEditingMediaSource(sourceName, delta: -1, scrollProxy: scrollProxy)
-                                    case .down:
-                                        moveEditingMediaSource(sourceName, delta: 1, scrollProxy: scrollProxy)
-                                    default:
-                                        break
-                                    }
-                                } : nil)
                                 .id(focusID)
                             }
                         }
                     }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 12)
+                    .padding(.vertical, 16)
+                    .padding(.horizontal, 24)
+                }
+                .scrollClipDisabled()
+                .defaultFocus($focusedSubpageItem, "datasource_local_sources", priority: .userInitiated)
+                .onChange(of: sourceOrderScrollToken) { _, _ in
+                    guard let targetID = sourceOrderScrollTarget else { return }
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        scrollProxy.scrollTo(targetID, anchor: .center)
+                    }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func sourceOrderActionOverlay(for sourceName: String) -> some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 10) {
+                Text(sourceName)
+                    .font(.system(size: 44, weight: .bold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                Text("调整视频源顺序")
+                    .font(.system(size: 26, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            .padding(.bottom, 18)
+
+            sourceOrderOverlayButton(
+                title: "移到第一位",
+                action: .moveToTop,
+                accessibilityID: "source_order_menu_move_top"
+            ) {
+                moveMediaSourceToTop(sourceName)
+            }
+
+            sourceOrderOverlayButton(
+                title: "编辑顺序",
+                action: .editOrder,
+                accessibilityID: "source_order_menu_edit_order"
+            ) {
+                beginEditingMediaSourceOrder(sourceName)
+            }
+
+            sourceOrderOverlayButton(
+                title: "取消",
+                action: .cancel,
+                accessibilityID: "source_order_menu_cancel"
+            ) {
+                dismissSourceOrderMenu(refocusing: sourceName)
+            }
+            .padding(.top, 10)
+        }
+        .frame(width: 440)
+        .defaultFocus($focusedOrderMenuAction, .moveToTop, priority: .userInitiated)
+        .focusScope(sourceOrderMenuFocusScope)
+        .focusSection()
+    }
+
+    private func sourceOrderOverlayButton(
+        title: String,
+        action: SourceOrderMenuAction,
+        accessibilityID: String,
+        handler: @escaping () -> Void
+    ) -> some View {
+        let isVisuallyFocused =
+            (focusedOrderMenuAction == action) ||
+            (!isSourceOrderMenuInteractive && action == .moveToTop)
+
+        return Button(action: handler) {
+            Text(title)
+                .font(.system(size: 28, weight: isVisuallyFocused ? .semibold : .medium))
+                .frame(maxWidth: .infinity)
+                .frame(height: 66)
+                .foregroundStyle(isVisuallyFocused ? Color.black : Color.white)
+                .background(
+                    Capsule()
+                        .fill(isVisuallyFocused ? Color.white : Color.white.opacity(0.15))
+                )
+                .scaleEffect(isVisuallyFocused ? 1.05 : 1.0)
+                .shadow(
+                    color: isVisuallyFocused ? Color.black.opacity(0.38) : .clear,
+                    radius: isVisuallyFocused ? 16 : 0,
+                    y: isVisuallyFocused ? 8 : 0
+                )
+                .animation(.easeInOut(duration: 0.14), value: isVisuallyFocused)
+        }
+        .buttonStyle(SettingsRowButtonStyle(enablePressScale: true))
+        .accessibilityIdentifier(accessibilityID)
+        .focused($focusedOrderMenuAction, equals: action)
+        .disabled(!isSourceOrderMenuInteractive)
+    }
+
+    @ViewBuilder
+    private func dropdownPickerOverlay(for presentation: SettingsDropdownPresentation) -> some View {
+        VStack(spacing: 14) {
+            Text(presentation.title)
+                .font(.system(size: 44, weight: .bold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.bottom, 18)
+
+            ForEach(Array(presentation.optionTitles.enumerated()), id: \.offset) { index, optionTitle in
+                let isSelected = index == presentation.selectedIndex
+                let isVisuallyFocused =
+                    (focusedDropdownOptionIndex == index) ||
+                    (focusedDropdownOptionIndex == nil && isSelected)
+
+                Button {
+                    presentation.onSelectIndex(index)
+                    dismissActiveDropdown()
+                } label: {
+                    ZStack {
+                        Text(optionTitle)
+                            .font(.system(size: 28, weight: isVisuallyFocused ? .semibold : .medium))
+                            .lineLimit(1)
+
+                        HStack {
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 22, weight: .bold))
+                            }
+                        }
+                        .padding(.horizontal, 26)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 64)
+                    .foregroundStyle(isVisuallyFocused ? Color.black : Color.white)
+                    .background(
+                        Capsule()
+                            .fill(isVisuallyFocused ? Color.white : Color.white.opacity(0.15))
+                    )
+                    .scaleEffect(isVisuallyFocused ? 1.05 : 1.0)
+                    .shadow(
+                        color: isVisuallyFocused ? Color.black.opacity(0.38) : .clear,
+                        radius: isVisuallyFocused ? 16 : 0,
+                        y: isVisuallyFocused ? 8 : 0
+                    )
+                    .animation(.easeInOut(duration: 0.14), value: isVisuallyFocused)
+                }
+                .buttonStyle(SettingsRowButtonStyle(enablePressScale: true))
+                .accessibilityLabel(optionTitle)
+                .accessibilityIdentifier("settings_dropdown_option_\(index)")
+                .focused($focusedDropdownOptionIndex, equals: index)
+            }
+        }
+        .frame(width: 460)
+        .defaultFocus($focusedDropdownOptionIndex, presentation.selectedIndex, priority: .userInitiated)
+        .focusScope(dropdownFocusScope)
+        .focusSection()
     }
 
     private var localMediaSourcesOptions: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 SettingsRowButton {
-                    showingAddLocalSourceSheet = true
+                    localSourceStatusMessage = nil
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        localSourceRoute = .selectServerType
+                    }
+                    restoreSubpageFocus("local_source_type_webdav")
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "plus.circle.fill")
                             .font(.headline)
-                        Text("添加本地媒体源（WebDAV / Emby / Jellyfin）")
+                        Text("添加本地媒体源")
                             .font(.headline.weight(.medium))
                             .lineLimit(1)
                         Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 16, weight: .semibold))
                     }
                     .padding(.horizontal, 28)
                     .frame(height: 74)
                 }
+                .accessibilityIdentifier("local_source_add_button")
                 .focused($focusedSubpageItem, equals: "local_source_add")
 
                 ForEach(localMediaSources) { source in
                     SettingsRowButton {
-                        selectedLocalSourceForAction = source
+                        localSourceStatusMessage = nil
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            localSourceRoute = .manageSource(source.id)
+                        }
+                        restoreSubpageFocus("local_source_action_edit")
                     } label: {
                         HStack(spacing: 14) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -1254,27 +1442,272 @@ struct SettingsView: View {
 
                             Spacer()
 
-                            Text(source.isEnabled ? "已启用" : "已停用")
-                                .font(.callout.weight(.semibold))
-                                .opacity(source.isEnabled ? 1.0 : 0.55)
+                            HStack(spacing: 10) {
+                                Text(source.isEnabled ? "已启用" : "已停用")
+                                    .font(.callout.weight(.semibold))
+                                    .opacity(source.isEnabled ? 1.0 : 0.55)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 16, weight: .semibold))
+                            }
                         }
                         .padding(.horizontal, 28)
                         .frame(height: 82)
                     }
+                    .accessibilityIdentifier("local_source_row_\(source.id)")
                     .focused($focusedSubpageItem, equals: "local_source_\(source.id)")
                 }
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 12)
+            .padding(.vertical, 16)
+            .padding(.horizontal, 24)
         }
+        .scrollClipDisabled()
+        .defaultFocus($focusedSubpageItem, "local_source_add", priority: .userInitiated)
+    }
+
+    private var localMediaSourceTypeSelectionOptions: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("选择服务器类型")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.6))
+
+                ForEach(Self.localSourceDisplayOrder) { kind in
+                    SettingsRowButton {
+                        beginConfiguringLocalSource(kind: kind, editingSource: nil)
+                    } label: {
+                        HStack {
+                            Text(kind.displayName)
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .accessibilityIdentifier("local_source_type_\(kind.rawValue)")
+                    .focused($focusedSubpageItem, equals: "local_source_type_\(kind.rawValue)")
+                }
+            }
+            .padding(.vertical, 16)
+            .padding(.horizontal, 24)
+        }
+        .scrollClipDisabled()
+        .defaultFocus($focusedSubpageItem, "local_source_type_webdav", priority: .userInitiated)
+    }
+
+    @ViewBuilder
+    private func localMediaSourceManageOptions(sourceID: Int) -> some View {
+        if let source = localMediaSources.first(where: { $0.id == sourceID }) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    SettingsRowButton {
+                        beginConfiguringLocalSource(kind: source.kind, editingSource: source)
+                    } label: {
+                        HStack {
+                            Text("修改")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .accessibilityIdentifier("local_source_action_edit")
+                    .focused($focusedSubpageItem, equals: "local_source_action_edit")
+
+                    SettingsRowButton {
+                        toggleLocalMediaSourceEnabled(source)
+                    } label: {
+                        HStack {
+                            Text(source.isEnabled ? "禁用" : "启用")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            Text(source.isEnabled ? "已启用" : "已禁用")
+                                .font(.callout.weight(.semibold))
+                                .opacity(0.75)
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .accessibilityIdentifier("local_source_action_toggle")
+                    .focused($focusedSubpageItem, equals: "local_source_action_toggle")
+
+                    SettingsRowButton {
+                        testExistingLocalMediaSource(source)
+                    } label: {
+                        HStack {
+                            Text("测试")
+                                .font(.headline.weight(.medium))
+
+                            Spacer()
+
+                            if isTestingLocalSource {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "network")
+                                    .font(.system(size: 18, weight: .semibold))
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .disabled(isTestingLocalSource)
+                    .accessibilityIdentifier("local_source_action_test")
+                    .focused($focusedSubpageItem, equals: "local_source_action_test")
+
+                    SettingsRowButton {
+                        sourcePendingDeletion = source
+                    } label: {
+                        HStack {
+                            Text("删除")
+                                .font(.headline.weight(.medium))
+                                .foregroundStyle(Color.red.opacity(0.95))
+
+                            Spacer()
+
+                            Image(systemName: "trash")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(Color.red.opacity(0.95))
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(height: 76)
+                    }
+                    .accessibilityIdentifier("local_source_action_delete")
+                    .focused($focusedSubpageItem, equals: "local_source_action_delete")
+                }
+                .padding(.vertical, 16)
+                .padding(.horizontal, 24)
+            }
+            .scrollClipDisabled()
+            .defaultFocus($focusedSubpageItem, "local_source_action_edit", priority: .userInitiated)
+        } else {
+            EmptyView()
+        }
+    }
+
+    private func localMediaSourceFormOptions(
+        kind: LocalMediaSourceKind,
+        editingSource: LocalMediaSourceConfig?
+    ) -> some View {
+        let canSave = SettingsValueNormalizer.canSaveLocalMediaSource(
+            name: draftLocalSourceName,
+            baseURL: draftLocalSourceBaseURL
+        )
+        let canTest = !draftLocalSourceBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isTestingLocalSource
+
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
+                SettingsFormInputRow(
+                    title: "名称",
+                    placeholder: "例如：客厅 NAS",
+                    text: $draftLocalSourceName,
+                    focusID: "local_source_form_name",
+                    focusedItem: $focusedSubpageItem,
+                    accessibilityIdentifier: "local_source_form_name_input"
+                )
+
+                SettingsFormInputRow(
+                    title: "服务器地址",
+                    placeholder: "例如：\(kind.urlPlaceholder)",
+                    text: $draftLocalSourceBaseURL,
+                    focusID: "local_source_form_url",
+                    focusedItem: $focusedSubpageItem,
+                    keyboardType: .URL,
+                    accessibilityIdentifier: "local_source_form_url_input"
+                )
+
+                if kind == .webdav {
+                    SettingsFormInputRow(
+                        title: "用户名",
+                        placeholder: "可选",
+                        text: $draftLocalSourceUsername,
+                        focusID: "local_source_form_username",
+                        focusedItem: $focusedSubpageItem,
+                        accessibilityIdentifier: "local_source_form_username_input"
+                    )
+
+                    SettingsFormInputRow(
+                        title: "密码",
+                        placeholder: "可选",
+                        text: $draftLocalSourcePassword,
+                        focusID: "local_source_form_password",
+                        focusedItem: $focusedSubpageItem,
+                        isSecure: true,
+                        accessibilityIdentifier: "local_source_form_password_input"
+                    )
+                } else {
+                    SettingsFormInputRow(
+                        title: "API Key",
+                        placeholder: "API Key / Token",
+                        text: $draftLocalSourceApiKey,
+                        focusID: "local_source_form_apikey",
+                        focusedItem: $focusedSubpageItem,
+                        accessibilityIdentifier: "local_source_form_apikey_input"
+                    )
+                }
+
+                SettingsRowButton {
+                    testDraftLocalMediaSource(kind: kind)
+                } label: {
+                    HStack {
+                        Text("测试连接")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        if isTestingLocalSource {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "network")
+                                .font(.system(size: 18, weight: .semibold))
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .disabled(!canTest)
+                .accessibilityIdentifier("local_source_form_test_button")
+                .focused($focusedSubpageItem, equals: "local_source_form_test")
+                .padding(.top, 6)
+
+                SettingsRowButton {
+                    saveDraftLocalMediaSource(kind: kind, editingSource: editingSource)
+                } label: {
+                    HStack {
+                        Text("保存")
+                            .font(.headline.weight(.medium))
+
+                        Spacer()
+
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                    }
+                    .padding(.horizontal, 28)
+                    .frame(height: 76)
+                }
+                .disabled(!canSave)
+                .accessibilityIdentifier("local_source_form_save_button")
+                .focused($focusedSubpageItem, equals: "local_source_form_save")
+            }
+            .padding(.vertical, 16)
+            .padding(.horizontal, 24)
+        }
+        .scrollClipDisabled()
+        .defaultFocus($focusedSubpageItem, "local_source_form_name", priority: .userInitiated)
     }
 
     private func sourceOrderFocusID(for name: String) -> String {
         "datasource_source_order_\(name)"
-    }
-
-    private var danmakuDisplayAreaLabel: String {
-        Self.danmakuAreaOptions.first(where: { abs($0.value - danmakuDisplayArea) < 0.01 })?.title ?? "全屏"
     }
 
     private var danmuApiSummaryLabel: String {
@@ -1420,42 +1853,177 @@ struct SettingsView: View {
         }
     }
 
-    private func moveMediaSourceToTop(_ sourceName: String, scrollProxy: ScrollViewProxy) {
+    private func restoreSubpageFocus(
+        _ focusID: String,
+        alsoAfter secondaryDelay: TimeInterval? = nil,
+        guardCondition: @escaping () -> Bool = { true }
+    ) {
+        DispatchQueue.main.async {
+            guard guardCondition() else { return }
+            focusedSubpageItem = focusID
+        }
+        if let secondaryDelay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + secondaryDelay) {
+                guard guardCondition() else { return }
+                focusedSubpageItem = focusID
+            }
+        }
+    }
+
+    private func refocusSubpageItem(
+        _ focusID: String,
+        alsoAfter secondaryDelay: TimeInterval? = nil,
+        guardCondition: @escaping () -> Bool = { true }
+    ) {
+        focusedSubpageItem = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard guardCondition() else { return }
+            focusedSubpageItem = focusID
+        }
+        if let secondaryDelay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + secondaryDelay) {
+                guard guardCondition() else { return }
+                focusedSubpageItem = focusID
+            }
+        }
+    }
+
+    private func restoreMainMenuFocus(_ target: SettingsSubpage) {
+        focusedMainMenuSubpage = target
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard selectedSubpage == nil else { return }
+            focusedMainMenuSubpage = target
+        }
+    }
+
+    private func openSourceOrderMenuVisual(for sourceName: String) {
+        isSourceOrderMenuInteractive = false
+        withAnimation(.easeOut(duration: 0.16)) {
+            sourceOrderMenuTarget = sourceName
+        }
+    }
+
+    private func activateSourceOrderMenuFocus(for sourceName: String) {
+        guard sourceOrderMenuTarget == sourceName else { return }
+        isSourceOrderMenuInteractive = true
+        if !isSidebarRevealLocked {
+            isSidebarRevealLocked = true
+        }
+        if columnVisibility != .detailOnly {
+            columnVisibility = .detailOnly
+        }
+        if focusedOrderMenuAction != .moveToTop {
+            focusedOrderMenuAction = .moveToTop
+        }
+        DispatchQueue.main.async {
+            guard sourceOrderMenuTarget == sourceName, isSourceOrderMenuInteractive else { return }
+            if focusedOrderMenuAction != .moveToTop {
+                focusedOrderMenuAction = .moveToTop
+            }
+        }
+    }
+
+    private func dismissSourceOrderMenu(refocusing sourceName: String) {
+        focusedOrderMenuAction = nil
+        isSourceOrderMenuInteractive = false
+        withAnimation(.easeOut(duration: 0.16)) {
+            sourceOrderMenuTarget = nil
+        }
+        let nextLocked = (editingOrderSourceName != nil)
+        if isSidebarRevealLocked != nextLocked {
+            isSidebarRevealLocked = nextLocked
+        }
+        refocusSubpageItem(
+            sourceOrderFocusID(for: sourceName),
+            guardCondition: {
+                selectedSubpage == .dataSource &&
+                localSourceRoute == nil &&
+                editingOrderSourceName == nil &&
+                sourceOrderMenuTarget == nil
+            }
+        )
+    }
+
+    private func scheduleSourceOrderScroll(to focusID: String, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard selectedSubpage == .dataSource, localSourceRoute == nil else { return }
+            sourceOrderScrollTarget = focusID
+            sourceOrderScrollToken += 1
+        }
+    }
+
+    private func moveMediaSourceToTop(_ sourceName: String) {
+        focusedOrderMenuAction = nil
+        isSourceOrderMenuInteractive = false
+        withAnimation(.easeOut(duration: 0.16)) {
+            sourceOrderMenuTarget = nil
+        }
+        if isSidebarRevealLocked {
+            isSidebarRevealLocked = false
+        }
+
         guard let currentIndex = orderedMediaSourceNames.firstIndex(of: sourceName) else { return }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
             let item = orderedMediaSourceNames.remove(at: currentIndex)
             orderedMediaSourceNames.insert(item, at: 0)
         }
         persistCurrentMediaSourceOrder()
+
         let focusID = sourceOrderFocusID(for: sourceName)
-        DispatchQueue.main.async {
-            focusedSubpageItem = focusID
-            withAnimation(.easeOut(duration: 0.18)) {
-                scrollProxy.scrollTo(focusID, anchor: .center)
+        refocusSubpageItem(
+            focusID,
+            alsoAfter: 0.20,
+            guardCondition: {
+                selectedSubpage == .dataSource &&
+                localSourceRoute == nil &&
+                editingOrderSourceName == nil &&
+                sourceOrderMenuTarget == nil
             }
-        }
+        )
+        scheduleSourceOrderScroll(to: focusID, delay: 0.06)
+        scheduleSourceOrderScroll(to: focusID, delay: 0.20)
     }
 
-    private func beginEditingMediaSourceOrder(_ sourceName: String, scrollProxy: ScrollViewProxy) {
-        guard orderedMediaSourceNames.contains(sourceName) else { return }
-        editingOrderSourceName = sourceName
-        let focusID = sourceOrderFocusID(for: sourceName)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            focusedSubpageItem = focusID
-            withAnimation(.easeOut(duration: 0.18)) {
-                scrollProxy.scrollTo(focusID, anchor: .center)
-            }
+    private func beginEditingMediaSourceOrder(_ sourceName: String) {
+        focusedOrderMenuAction = nil
+        isSourceOrderMenuInteractive = false
+        withAnimation(.easeOut(duration: 0.16)) {
+            sourceOrderMenuTarget = nil
         }
+
+        guard orderedMediaSourceNames.contains(sourceName) else { return }
+        if !isSidebarRevealLocked {
+            isSidebarRevealLocked = true
+        }
+        if columnVisibility != .detailOnly {
+            columnVisibility = .detailOnly
+        }
+        editingOrderSourceName = sourceName
+
+        let focusID = sourceOrderFocusID(for: sourceName)
+        refocusSubpageItem(
+            focusID,
+            alsoAfter: 0.20,
+            guardCondition: { editingOrderSourceName == sourceName }
+        )
+        scheduleSourceOrderScroll(to: focusID, delay: 0.06)
+        scheduleSourceOrderScroll(to: focusID, delay: 0.20)
     }
 
     private func moveEditingMediaSource(_ sourceName: String, delta: Int, scrollProxy: ScrollViewProxy) {
-        guard let index = orderedMediaSourceNames.firstIndex(of: sourceName) else { return }
+        let focusID = sourceOrderFocusID(for: sourceName)
+        guard let index = orderedMediaSourceNames.firstIndex(of: sourceName) else {
+            focusedSubpageItem = focusID
+            return
+        }
         let targetIndex = index + delta
-        guard orderedMediaSourceNames.indices.contains(targetIndex) else { return }
+        guard orderedMediaSourceNames.indices.contains(targetIndex) else {
+            focusedSubpageItem = focusID
+            return
+        }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
             orderedMediaSourceNames.swapAt(index, targetIndex)
         }
-        let focusID = sourceOrderFocusID(for: sourceName)
         focusedSubpageItem = focusID
         DispatchQueue.main.async {
             withAnimation(.easeOut(duration: 0.18)) {
@@ -1464,15 +2032,59 @@ struct SettingsView: View {
         }
     }
 
+    private func openDropdown(_ presentation: SettingsDropdownPresentation) {
+        dropdownReturnFocusID = focusedSubpageItem
+        if !isSidebarRevealLocked {
+            isSidebarRevealLocked = true
+        }
+        if columnVisibility != .detailOnly {
+            columnVisibility = .detailOnly
+        }
+        focusedDropdownOptionIndex = presentation.selectedIndex
+        withAnimation(.easeOut(duration: 0.18)) {
+            activeDropdown = presentation
+        }
+        DispatchQueue.main.async {
+            guard activeDropdown?.id == presentation.id else { return }
+            if focusedDropdownOptionIndex != presentation.selectedIndex {
+                focusedDropdownOptionIndex = presentation.selectedIndex
+            }
+        }
+    }
+
+    private func dismissActiveDropdown() {
+        let returnID = dropdownReturnFocusID
+        focusedDropdownOptionIndex = nil
+        dropdownReturnFocusID = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            activeDropdown = nil
+        }
+        let nextLocked = (editingOrderSourceName != nil || isSourceOrderMenuInteractive)
+        if isSidebarRevealLocked != nextLocked {
+            isSidebarRevealLocked = nextLocked
+        }
+        if let returnID {
+            refocusSubpageItem(
+                returnID,
+                guardCondition: {
+                    activeDropdown == nil && sourceOrderMenuTarget == nil
+                }
+            )
+        }
+    }
+
     private func commitMediaSourceOrderEditing() {
         let sourceToKeepFocused = editingOrderSourceName
         editingOrderSourceName = nil
+        isSidebarRevealLocked = false
         persistCurrentMediaSourceOrder()
         if let sourceToKeepFocused {
-            let focusID = sourceOrderFocusID(for: sourceToKeepFocused)
-            DispatchQueue.main.async {
-                focusedSubpageItem = focusID
-            }
+            refocusSubpageItem(
+                sourceOrderFocusID(for: sourceToKeepFocused),
+                guardCondition: {
+                    selectedSubpage == .dataSource && localSourceRoute == nil && editingOrderSourceName == nil
+                }
+            )
         }
     }
 
@@ -1525,194 +2137,209 @@ struct SettingsView: View {
         }
     }
 
-    private func cycleDanmakuDisplayArea() {
-        let options = Self.danmakuAreaOptions
-        if let idx = options.firstIndex(where: { abs($0.value - danmakuDisplayArea) < 0.01 }) {
-            danmakuDisplayArea = options[(idx + 1) % options.count].value
+    private func beginConfiguringLocalSource(
+        kind: LocalMediaSourceKind,
+        editingSource: LocalMediaSourceConfig?
+    ) {
+        if let editingSource {
+            draftLocalSourceName = editingSource.name
+            draftLocalSourceBaseURL = editingSource.baseURL
+            draftLocalSourceUsername = editingSource.username
+            draftLocalSourcePassword = editingSource.password
+            draftLocalSourceApiKey = editingSource.apiKey
         } else {
-            danmakuDisplayArea = AniTVDatabase.defaultDanmakuDisplayArea
+            draftLocalSourceName = ""
+            draftLocalSourceBaseURL = ""
+            draftLocalSourceUsername = ""
+            draftLocalSourcePassword = ""
+            draftLocalSourceApiKey = ""
         }
+        draftLocalSourceStatusMessage = nil
+        isTestingLocalSource = false
+        withAnimation(.easeInOut(duration: 0.25)) {
+            localSourceRoute = .configure(kind: kind, editingSource: editingSource)
+        }
+        restoreSubpageFocus("local_source_form_name")
+    }
+
+    private func makeDraftLocalSourceConfig(
+        kind: LocalMediaSourceKind,
+        editingSource: LocalMediaSourceConfig?
+    ) -> LocalMediaSourceConfig {
+        LocalMediaSourceConfig(
+            id: editingSource?.id ?? 0,
+            name: draftLocalSourceName.trimmingCharacters(in: .whitespacesAndNewlines),
+            kind: kind,
+            baseURL: draftLocalSourceBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            username: kind == .webdav ? draftLocalSourceUsername.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            password: kind == .webdav ? draftLocalSourcePassword : "",
+            apiKey: kind == .webdav ? "" : draftLocalSourceApiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            isEnabled: editingSource?.isEnabled ?? true
+        )
+    }
+
+    private func testDraftLocalMediaSource(kind: LocalMediaSourceKind) {
+        let draft = makeDraftLocalSourceConfig(kind: kind, editingSource: nil)
+        guard !draft.baseURL.isEmpty, !isTestingLocalSource else { return }
+
+        isTestingLocalSource = true
+        draftLocalSourceStatusMessage = "正在测试连接…"
         Task {
-            try? await AniTVDatabase.setDanmakuDisplayArea(danmakuDisplayArea, in: database)
+            let result = await LocalMediaServerClient.shared.testConnection(source: draft)
+            switch result {
+            case .success(let message):
+                draftLocalSourceStatusMessage = message
+            case .failure(let error):
+                draftLocalSourceStatusMessage = "连接失败：\(error.localizedDescription)"
+            }
+            isTestingLocalSource = false
         }
     }
 
-    private func cycleSkipOPEDMode() {
-        let modes = SkipOPEDMode.allCases
-        if let idx = modes.firstIndex(of: skipOPEDMode) {
-            skipOPEDMode = modes[(idx + 1) % modes.count]
-        } else {
-            skipOPEDMode = AniTVDatabase.defaultSkipOPEDMode
-        }
+    private func saveDraftLocalMediaSource(
+        kind: LocalMediaSourceKind,
+        editingSource: LocalMediaSourceConfig?
+    ) {
+        guard SettingsValueNormalizer.canSaveLocalMediaSource(
+            name: draftLocalSourceName,
+            baseURL: draftLocalSourceBaseURL
+        ) else { return }
+
+        let draft = makeDraftLocalSourceConfig(kind: kind, editingSource: editingSource)
         Task {
-            try? await AniTVDatabase.setSkipOPEDMode(skipOPEDMode, in: database)
+            if let editingSource {
+                let updated = try? await AniTVDatabase.updateLocalMediaSource(
+                    id: editingSource.id,
+                    name: draft.name,
+                    kind: kind,
+                    baseURL: draft.baseURL,
+                    username: draft.username,
+                    password: draft.password,
+                    apiKey: draft.apiKey,
+                    in: database
+                )
+                await loadSettings()
+                draftLocalSourceStatusMessage = nil
+                localSourceStatusMessage = "已保存「\(updated?.name ?? draft.name)」"
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    localSourceRoute = .manageSource(editingSource.id)
+                }
+                restoreSubpageFocus("local_source_action_edit")
+            } else {
+                let inserted = try? await AniTVDatabase.insertLocalMediaSource(
+                    name: draft.name,
+                    kind: kind,
+                    baseURL: draft.baseURL,
+                    username: draft.username,
+                    password: draft.password,
+                    apiKey: draft.apiKey,
+                    isEnabled: true,
+                    in: database
+                )
+                await loadSettings()
+                draftLocalSourceStatusMessage = nil
+                localSourceStatusMessage = "已添加「\(inserted?.name ?? draft.name)」"
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    localSourceRoute = .list
+                }
+                if let inserted {
+                    restoreSubpageFocus("local_source_\(inserted.id)")
+                } else {
+                    restoreSubpageFocus("local_source_add")
+                }
+            }
         }
     }
 
-    private func cycleSkipOPEDEndOffset() {
-        let offsets = SkipOPEDEndOffset.allCases
-        if let idx = offsets.firstIndex(of: skipOPEDEndOffset) {
-            skipOPEDEndOffset = offsets[(idx + 1) % offsets.count]
-        } else {
-            skipOPEDEndOffset = AniTVDatabase.defaultSkipOPEDEndOffset
-        }
+    private func toggleLocalMediaSourceEnabled(_ source: LocalMediaSourceConfig) {
+        let nextEnabled = !source.isEnabled
         Task {
-            try? await AniTVDatabase.setSkipOPEDEndOffset(skipOPEDEndOffset, in: database)
+            try? await AniTVDatabase.setLocalMediaSourceEnabled(
+                id: source.id,
+                isEnabled: nextEnabled,
+                in: database
+            )
+            await loadSettings()
+            localSourceStatusMessage = nextEnabled
+                ? "已启用「\(source.name)」"
+                : "已禁用「\(source.name)」"
         }
     }
 
-    private func cycleSearchConcurrency() {
-        let values = [1, 3, 5, 8, 10]
-        if let idx = values.firstIndex(of: searchConcurrency) {
-            searchConcurrency = values[(idx + 1) % values.count]
-        } else {
-            searchConcurrency = 5
-        }
+    private func testExistingLocalMediaSource(_ source: LocalMediaSourceConfig) {
+        guard !isTestingLocalSource else { return }
+        isTestingLocalSource = true
+        localSourceStatusMessage = "正在测试「\(source.name)」…"
         Task {
-            try? await AniTVDatabase.setPlaybackSearchConcurrency(searchConcurrency, in: database)
-        }
-    }
-
-    private func cycleCompletionThreshold() {
-        let values = [0.8, 0.85, 0.9, 0.95]
-        if let idx = values.firstIndex(where: { abs($0 - completionThreshold) < 0.01 }) {
-            completionThreshold = values[(idx + 1) % values.count]
-        } else {
-            completionThreshold = 0.9
-        }
-        Task {
-            try? await AniTVDatabase.setPlaybackCompletionThreshold(completionThreshold, in: database)
+            let result = await LocalMediaServerClient.shared.testConnection(source: source)
+            switch result {
+            case .success(let info):
+                localSourceStatusMessage = "\(source.name)：\(info)"
+            case .failure(let error):
+                localSourceStatusMessage = "\(source.name)：\(error.localizedDescription)"
+            }
+            isTestingLocalSource = false
         }
     }
 }
 
 // MARK: - Focus-aware Buttons for tvOS (Pill shape Capsule)
+struct SettingsRowButtonStyle: ButtonStyle {
+    var enablePressScale: Bool = true
+
+    func makeBody(configuration: SwiftUI.ButtonStyleConfiguration) -> some View {
+        configuration.label
+            .focusEffectDisabled(true)
+            .scaleEffect(enablePressScale && configuration.isPressed ? 0.98 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
 struct SettingsRowButton<Content: View>: View {
+    var enablePressScale: Bool = true
+    var isEditingHighlight: Bool = false
     let action: () -> Void
     @ViewBuilder let label: () -> Content
 
     var body: some View {
         Button(action: action) {
-            SettingsRowContent(label: label)
+            SettingsRowContent(isEditingHighlight: isEditingHighlight, label: label)
         }
-        .buttonStyle(CleanButtonStyle())
+        .buttonStyle(SettingsRowButtonStyle(enablePressScale: enablePressScale))
     }
 }
 
 struct SettingsRowContent<Content: View>: View {
+    var isEditingHighlight: Bool = false
     @ViewBuilder let label: () -> Content
     @Environment(\.isFocused) private var isFocused
 
+    private var isHighlighted: Bool {
+        isFocused || isEditingHighlight
+    }
+
     var body: some View {
         label()
+            .frame(maxWidth: .infinity)
             .foregroundStyle(isFocused ? Color.black : Color.white)
             .background(
                 Capsule()
                     .fill(isFocused ? Color.white : Color.white.opacity(0.18))
             )
-            .scaleEffect(isFocused ? 1.03 : 1.0)
-            .animation(.easeInOut(duration: 0.15), value: isFocused)
-    }
-}
-
-private struct AddLocalMediaSourceSheet: View {
-    let onSave: (LocalMediaSourceConfig) -> Void
-    let onCancel: () -> Void
-
-    @State private var kind: LocalMediaSourceKind = .webdav
-    @State private var name: String = ""
-    @State private var baseURL: String = ""
-    @State private var username: String = ""
-    @State private var password: String = ""
-    @State private var apiKey: String = ""
-    @State private var testStatus: String? = nil
-    @State private var isTesting: Bool = false
-
-    private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var draftConfig: LocalMediaSourceConfig {
-        LocalMediaSourceConfig(
-            id: 0,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            kind: kind,
-            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: password,
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            isEnabled: true
-        )
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("服务器类型") {
-                    Picker("类型", selection: $kind) {
-                        ForEach(LocalMediaSourceKind.allCases) { item in
-                            Text(item.displayName).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                Section("连接信息") {
-                    TextField("名称（如：客厅 NAS）", text: $name)
-                    TextField("地址（如：\(kind.urlPlaceholder)）", text: $baseURL)
-                        .autocorrectionDisabled()
-                    if kind == .webdav {
-                        TextField("用户名（可选）", text: $username)
-                            .autocorrectionDisabled()
-                        SecureField("密码（可选）", text: $password)
-                    } else {
-                        TextField("API Key / Token", text: $apiKey)
-                            .autocorrectionDisabled()
-                    }
-                }
-
-                if let testStatus {
-                    Section("连接状态") {
-                        Text(testStatus)
-                    }
-                }
-
-                Section {
-                    Button {
-                        Task {
-                            isTesting = true
-                            testStatus = "正在测试连接…"
-                            let result = await LocalMediaServerClient.shared.testConnection(source: draftConfig)
-                            switch result {
-                            case .success(let message):
-                                testStatus = message
-                            case .failure(let error):
-                                testStatus = "连接失败：\(error.localizedDescription)"
-                            }
-                            isTesting = false
-                        }
-                    } label: {
-                        if isTesting {
-                            ProgressView()
-                        } else {
-                            Label("测试连接", systemImage: "network")
-                        }
-                    }
-                    .disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTesting)
-
-                    Button {
-                        onSave(draftConfig)
-                    } label: {
-                        Label("保存", systemImage: "checkmark.circle.fill")
-                    }
-                    .disabled(!canSave)
-
-                    Button("取消", role: .cancel, action: onCancel)
-                }
-            }
-            .navigationTitle("添加本地媒体源")
-        }
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isEditingHighlight ? Color.cyan : Color.clear,
+                        lineWidth: 3
+                    )
+            )
+            .scaleEffect(isHighlighted ? 1.03 : 1.0)
+            .shadow(
+                color: isEditingHighlight ? Color.black.opacity(0.45) : .clear,
+                radius: isEditingHighlight ? 18 : 0,
+                y: isEditingHighlight ? 6 : 0
+            )
+            .animation(.easeInOut(duration: 0.15), value: isHighlighted)
     }
 }
 
