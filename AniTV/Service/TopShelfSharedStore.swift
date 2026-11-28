@@ -80,7 +80,7 @@ nonisolated struct TopShelfSnapshot: Codable, Equatable, Sendable {
 
 nonisolated enum TopShelfSharedStore {
     static let defaultAppGroupID = "group.xyz.moyuwang.AniTV"
-    static let bangumiUserAgent = "moyuwang/AniTV/0.2.1 (tvOS) (https://github.com/moyuwangP/AniTV)"
+    static let bangumiUserAgent = "moyuwang/AniTV/0.3.0 (tvOS) (https://github.com/moyuwangP/AniTV)"
     private static let snapshotFileName = "top-shelf-snapshot.json"
     private static let postersFolderName = "TopShelfPosters"
     private static let defaultsSnapshotKey = "anitv.topShelf.snapshot.v1"
