@@ -519,6 +519,7 @@ private struct AnimeDetailScreen: View {
             AnimeDetailView(
                 bgmId: bgmId,
                 playerDismissRefreshToken: router.playerDismissRefreshToken,
+                openAnimeDetail: router.showAnimeDetail,
                 openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
                     router.showEpisodePlayer(
                         episodes: episodes,

@@ -5,15 +5,16 @@
 //  Created by Feiran Yang on 2026/2/13.
 //
 
-
 import SwiftUI
 import Kingfisher
 import SQLiteData
 
 struct AnimeDetailView: View {
     let bgmId: Int
+    let openAnimeDetail: (Int) -> Void
     let openEpisodePlayer: ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void
     let playerDismissRefreshToken: Int
+
     @Dependency(\.defaultDatabase) private var database
     @State private var showingFullInfo = false
     @State private var subject: SubjectDetailDTO?
@@ -33,12 +34,63 @@ struct AnimeDetailView: View {
     @State private var detailRefreshToken = 1
     @State private var shouldPromptMarkWatchingAfterPlayerExit = false
     @State private var showingMarkWatchingPrompt = false
+    @State private var relatedSubjects: [BgmRelatedSubjectDTO] = []
     @State private var characters: [BgmRelatedCharacterDTO] = []
     @State private var persons: [BgmRelatedPersonDTO] = []
     @State private var comments: [BgmSubjectCommentDTO] = []
     @State private var commentsTotal: Int = 0
     @State private var isLoadingMoreComments = false
     @State private var selectedCommentForSheet: BgmSubjectCommentDTO?
+
+    @FocusState private var focusedField: HeroFocusField?
+    @FocusState private var focusedEpisodeID: Int?
+    @FocusState private var focusedRelatedSubjectID: Int?
+    @FocusState private var focusedCharacterID: Int?
+    @FocusState private var focusedStaffKey: String?
+    @FocusState private var focusedCommentID: CommentShelfItemID?
+    @FocusState private var isFooterFocused: Bool
+    @Namespace private var focusNamespace
+
+    @State private var scrolledEpisodeID: Int?
+    @State private var manualLeadingEpisodeID: Int?
+    @State private var isShelfTitleLifted: Bool = false
+
+    @State private var scrolledRelatedSubjectID: Int?
+    @State private var manualLeadingRelatedSubjectID: Int?
+    @State private var isRelatedTitleLifted: Bool = false
+
+    @State private var scrolledCharacterID: Int?
+    @State private var manualLeadingCharacterID: Int?
+    @State private var isCharactersTitleLifted: Bool = false
+
+    @State private var scrolledStaffKey: String?
+    @State private var manualLeadingStaffKey: String?
+    @State private var isStaffTitleLifted: Bool = false
+
+    @State private var scrolledCommentID: CommentShelfItemID?
+    @State private var manualLeadingCommentID: CommentShelfItemID?
+    @State private var isCommentsTitleLifted: Bool = false
+
+    @State private var scrollOffset: CGFloat = 0
+
+    private enum HeroFocusField: Hashable {
+        case playButton
+        case collectionButton
+        case infoButton
+    }
+
+    private enum CommentShelfItemID: Hashable {
+        case comment(Int)
+        case loadMore
+    }
+
+    private enum DetailShelfKind {
+        case episodes
+        case related
+        case characters
+        case staff
+        case comments
+    }
 
     private var isBackdropTMDB: Bool {
         backdropURL?.host?.contains("tmdb.org") == true
@@ -47,310 +99,134 @@ struct AnimeDetailView: View {
     init(
         bgmId: Int,
         playerDismissRefreshToken: Int = 0,
+        openAnimeDetail: @escaping (Int) -> Void = { _ in },
         openEpisodePlayer: @escaping ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void = { _, _, _, _ in }
     ) {
         self.bgmId = bgmId
         self.playerDismissRefreshToken = playerDismissRefreshToken
+        self.openAnimeDetail = openAnimeDetail
         self.openEpisodePlayer = openEpisodePlayer
     }
-    
+
     var body: some View {
+        let blurProgress = min(max(scrollOffset / 260, 0), 1)
+        let episodeHeaderOpacity = min(max((scrollOffset - 40) / 100, 0), 1)
+        let centeredLogoIn = min(max((scrollOffset - 120) / 160, 0), 1)
+        let centeredLogoOut = 1 - min(max((scrollOffset - 620) / 180, 0), 1)
+        let centeredLogoOpacity = centeredLogoIn * centeredLogoOut
+
         ZStack {
-            //Layer 1: 沉浸式背景图
+            // Layer 1: 沉浸式全屏背景图 + 滚动驱动模糊与暗雾遮罩
             GeometryReader { proxy in
                 KFImage(backdropURL)
                     .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
                     .resizable()
                     .placeholder {
-                        Color.gray.opacity(0.3)
+                        Color.gray.opacity(0.25)
                     }
                     .aspectRatio(contentMode: .fill)
                     .frame(width: proxy.size.width, height: proxy.size.height)
-                    .overlay(
-                        // 渐变遮罩：从下往上变黑，保证文字清晰
+                    .scaleEffect(1 + blurProgress * 0.06)
+                    .blur(radius: blurProgress * 44)
+                    .clipped()
+                    .overlay {
                         LinearGradient(
                             gradient: Gradient(colors: [
-                                .black.opacity(0.95),
-                                .black.opacity(0.6),
+                                .black.opacity(0.84),
+                                .black.opacity(0.42),
                                 .clear
                             ]),
                             startPoint: .bottom,
                             endPoint: .top
                         )
-                    )
-                    
-                
+                        .opacity(1 - blurProgress * 0.5)
+                    }
+                    .overlay {
+                        Color(white: 0.22)
+                            .opacity(blurProgress * 0.62)
+                    }
             }
-            .edgesIgnoringSafeArea(.all) // 铺满全屏
-            
-            // Layer 2: 内容区域（支持向下滚动查看演职员与吐槽）
+            .ignoresSafeArea()
+
+            // Layer 2: 垂直内容流
             GeometryReader { screenProxy in
+                let heroHeight = max(840, screenProxy.size.height - 130)
+
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 44) {
-                        VStack(alignment: .leading, spacing: 40) {
-                            Spacer(minLength: 40) // 把首屏内容推到底部
-                            
-                            // A. 顶部元信息区 (标题 + 简介)
-                            HStack(alignment: .bottom, spacing: 60) {
-                                VStack(alignment: .leading, spacing: 20) {
-                                    // 1. 标题 (优先展示 Logo，回退展示文字)
-                                    Group {
-                                        switch titleDisplayMode {
-                                        case .chineseLogo(let url, let aspect), .originalLogo(let url, let aspect):
-                                            KFImage(url)
-                                                .resizable()
-                                                .placeholder {
-                                                    Text(displayName)
-                                                        .font(.system(size: 60, weight: .heavy, design: .rounded))
-                                                        .shadow(radius: 10)
-                                                }
-                                                .aspectRatio(aspect, contentMode: .fit)
-                                                .frame(maxHeight: 120, alignment: .leading)
-                                                .shadow(color: .black.opacity(0.8), radius: 10, x: 0, y: 5)
-                                        case .text(let title):
-                                            Text(title)
-                                                .font(.system(size: 60, weight: .heavy, design: .rounded))
-                                                .shadow(radius: 10)
-                                        }
-                                    }
-                                    
-                                    // 2. 标签行 (年份 | 评分 | 类型)
-                                    HStack(spacing: 20) {
-                                        if let starts = startDate {
-                                            var dateString: String {
-                                                let formatter = DateFormatter()
-                                                formatter.dateFormat = "yyyy年M月"
-                                                return formatter.string(from: starts)
-                                            }
-                                            BadgeView(text: dateString)
-                                        }
-                                        BadgeView(text: typeText.uppercased())
-                                        if !secondaryTitleText.isEmpty {
-                                            Text(secondaryTitleText)
-                                        }
-                                    }
-                                    
-                                    ScoreView(
-                                        score: score,
-                                        count: count,
-                                        rank: rank
-                                    )
-                                    // 给评分和下方的标签加点间距
-                                    .padding(.bottom, 10)
-                                    
-                                    // 3. 简介 (限制行数，白字，focus后黑字白底)
-                                    Button(action: { self.showingFullInfo = true }) {
-                                        Text(infoText)
-                                            .font(.body)
-                                            .foregroundColor(isDescriptionFocused ? .black : .white)
-                                            .lineLimit(3)
-                                            .frame(maxWidth: 900, alignment: .leading)
-                                            .background(
-                                                isDescriptionFocused ? Color.white : Color.clear,
-                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .focused($focusedField, equals: "description")
-                                    .animation(.easeInOut(duration: 0.18), value: isDescriptionFocused)
-                                    
-                                    // 4. 操作按钮组
-                                    HStack(spacing: 20) {
-                                        Button(action: handlePlayButtonTap) {
-                                            Label(playButtonTitle, systemImage: "play.fill")
-                                                .padding(.horizontal, 20)
-                                                .padding(.vertical, 10)
-                                        }
-                                        // 2. 修正这里：参数是 (true, in: namespace)
-                                        .prefersDefaultFocus(true, in: focusNamespace)
-                                        .focused($focusedField, equals: "playButton")
-                                        
-                                        Menu {
-                                            ForEach(subjectCollectionMenuOptions, id: \.rawValue) { option in
-                                                Button {
-                                                    handleSubjectCollectionMenuSelection(option)
-                                                } label: {
-                                                    Label(option.title, systemImage: option.systemImage)
-                                                }
-                                            }
-                                        } label: {
-                                            Label(subjectCollectionButtonTitle, systemImage: subjectCollectionButtonSystemImage)
-                                        }
-                                    }
-                                }.focusScope(focusNamespace)
-                            }
-                            
-                            // B. 底部剧集列表 (Shelf)
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("剧集列表")
-                                    .font(.title3)
-                                    .fontWeight(.bold)
-                                    .offset(y: isShelfTitleLifted ? -16 : 0)
-                                    .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isShelfTitleLifted)
+                        // A. 首屏 Hero 区域
+                        heroSection(height: heroHeight)
 
-                                ScrollViewReader { scrollProxy in
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 40) {
-                                            if isEpisodesLoading && episodes.isEmpty {
-                                                ForEach(0..<6, id: \.self) { _ in
-                                                    EpisodeSkeletonCardView()
-                                                }
-                                            } else {
-                                                ForEach(episodes, id: \.id) { episode in
-                                                    EpisodeCardView(
-                                                        episodeInfo: episode,
-                                                        sessionTitle: displayName,
-                                                        stillURL: episodeStills[episode.id],
-                                                        isWatched: effectiveIsWatched(for: episode),
-                                                        onOpenPlayer: {
-                                                            handleEpisodeCardTap(episode)
-                                                        },
-                                                        onToggleWatched: {
-                                                            handleEpisodeWatchToggle(episode)
-                                                        }
-                                                    )
-                                                    .id(episode.id)
-                                                    .focused($focusedEpisodeID, equals: episode.id)
-                                                }
-                                            }
-                                        }
-                                        .padding(.top, 22)
-                                        .padding(.bottom, 50)
-                                        .scrollTargetLayout()
-                                    }
-                                    .scrollPosition(id: $scrolledEpisodeID)
-                                    .frame(height: 320)
-                                    .onChange(of: scrolledEpisodeID) { _, newScrolledID in
-                                        guard let newScrolledID else { return }
-                                        manualLeadingEpisodeID = newScrolledID
-                                        updateTitleLiftState(for: focusedEpisodeID)
-                                    }
-                                    .onChange(of: focusedEpisodeID) { _, newID in
-                                        updateTitleLiftState(for: newID)
-                                    }
-                                    .onChange(of: firstUnwatchedEpisode?.id) { _, episodeID in
-                                        guard let episodeID else { return }
-                                        withAnimation(.easeInOut(duration: 0.25)) {
-                                            scrollProxy.scrollTo(episodeID, anchor: .leading)
-                                        }
-                                    }
-                                    .onAppear {
-                                        guard let episodeID = firstUnwatchedEpisode?.id else { return }
-                                        DispatchQueue.main.async {
-                                            scrollProxy.scrollTo(episodeID, anchor: .leading)
-                                        }
-                                    }
-                                }
-                            }
-                            .focusSection()
+                        // B. 剧集列表
+                        if isEpisodesLoading || !episodes.isEmpty {
+                            episodesSection(headerOpacity: episodeHeaderOpacity)
                         }
-                        .frame(minHeight: screenProxy.size.height, alignment: .bottomLeading)
 
-                        // C. 角色与声优 (演职员)
+                        // C. 关联条目
+                        if !relatedSubjects.isEmpty {
+                            relatedSubjectsSection
+                        }
+
+                        // D. 角色与声优
                         if !characters.isEmpty {
-                            VStack(alignment: .leading, spacing: 18) {
-                                Text("角色与声优")
-                                    .font(.title3)
-                                    .fontWeight(.bold)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 32) {
-                                        ForEach(characters.prefix(30)) { character in
-                                            DetailCharacterCardView(character: character)
-                                        }
-                                    }
-                                    .padding(.vertical, 14)
-                                }
-                            }
-                            .focusSection()
+                            charactersSection
                         }
 
-                        // D. 制作人员 (Staff)
+                        // E. 制作人员
                         if !persons.isEmpty {
-                            VStack(alignment: .leading, spacing: 18) {
-                                Text("制作人员")
-                                    .font(.title3)
-                                    .fontWeight(.bold)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 28) {
-                                        ForEach(dedupedPersons.prefix(30), id: \.uniqueKey) { person in
-                                            DetailStaffCardView(person: person)
-                                        }
-                                    }
-                                    .padding(.vertical, 14)
-                                }
-                            }
-                            .focusSection()
+                            staffSection
                         }
 
-                        // E. 番剧吐槽
+                        // F. 番剧吐槽
                         if !comments.isEmpty {
-                            VStack(alignment: .leading, spacing: 18) {
-                                HStack(alignment: .firstTextBaseline, spacing: 14) {
-                                    Text("番剧吐槽")
-                                        .font(.title3)
-                                        .fontWeight(.bold)
+                            commentsSection
+                        }
 
-                                    if commentsTotal > 0 {
-                                        Text("\(commentsTotal) 条评价")
-                                            .font(.callout)
-                                            .foregroundStyle(.white.opacity(0.6))
-                                    }
-                                }
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 30) {
-                                        ForEach(comments) { item in
-                                            DetailCommentCardView(comment: item) {
-                                                selectedCommentForSheet = item
-                                            }
-                                        }
-
-                                        if comments.count < commentsTotal {
-                                            Button {
-                                                Task {
-                                                    await loadMoreComments()
-                                                }
-                                            } label: {
-                                                VStack(spacing: 12) {
-                                                    if isLoadingMoreComments {
-                                                        ProgressView()
-                                                            .tint(.white)
-                                                    } else {
-                                                        Image(systemName: "ellipsis.circle")
-                                                            .font(.system(size: 36, weight: .semibold))
-                                                        Text("加载更多吐槽")
-                                                            .font(.headline)
-                                                    }
-                                                }
-                                                .foregroundStyle(.white.opacity(0.85))
-                                                .frame(width: 240, height: 228)
-                                                .background(Color.white.opacity(0.1))
-                                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                            }
-                                            .buttonStyle(.card)
-                                        }
-                                    }
-                                    .padding(.vertical, 16)
-                                }
-                            }
-                            .focusSection()
+                        // G. 底部深色信息与标签区
+                        let infoItems = AnimeDetailMetadataBuilder.buildInfoItems(
+                            subject: subject,
+                            episodesCount: episodes.count
+                        )
+                        let tagGroups = AnimeDetailMetadataBuilder.buildTagGroups(subject: subject)
+                        if !infoItems.isEmpty || !tagGroups.isEmpty {
+                            DetailFooterInfoTagsView(
+                                infoItems: infoItems,
+                                tagGroups: tagGroups
+                            )
+                            .focused($isFooterFocused)
+                            .padding(.top, 12)
                         }
                     }
-                    .padding(.bottom, 80)
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    max(0, geometry.contentOffset.y)
+                } action: { _, newValue in
+                    scrollOffset = newValue
                 }
             }
+            .ignoresSafeArea()
+
+            // Layer 3: 下翻时顶部居中节目 Logo / 标题过渡
+            VStack {
+                scrolledCenteredHeaderView
+                    .opacity(centeredLogoOpacity)
+                    .padding(.top, 24)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .ignoresSafeArea(edges: .top)
         }
         .onAppear {
-            focusedField = "playButton"
+            focusedField = .playButton
         }
         .onChange(of: focusedField) { _, newField in
             if newField != nil {
-                // 焦点真正离开了剧集列表（例如移动到了“开始播放”或“简介”），落下标题
-                if isShelfTitleLifted {
-                    isShelfTitleLifted = false
-                }
+                dropShelfTitles()
+            }
+        }
+        .onChange(of: isFooterFocused) { _, isFocused in
+            if isFocused {
+                dropShelfTitles()
             }
         }
         .onChange(of: playerDismissRefreshToken) { _, refreshToken in
@@ -362,20 +238,7 @@ struct AnimeDetailView: View {
             await loadData()
         }
         .sheet(isPresented: $showingFullInfo) {
-            VStack(spacing: 30) {
-                Text("简介")
-                    .font(.title.bold())
-                
-                ScrollView {
-                    Text(infoText)
-                        .font(.body)
-                }
-                
-                Button("关闭") {
-                    self.showingFullInfo = false
-                }
-            }
-            .padding(60)
+            fullInfoSheetView
         }
         .sheet(item: $selectedCommentForSheet) { comment in
             DetailCommentReaderSheet(comment: comment) {
@@ -429,53 +292,569 @@ struct AnimeDetailView: View {
             Text("当前条目还没有收藏状态，是否将其标记为在看？")
         }
     }
-    
-    // 用于管理焦点的命名空间
-    @FocusState private var focusedField: String?
-    @FocusState private var focusedEpisodeID: Int?
-    @Namespace var focusNamespace
 
-    @State private var scrolledEpisodeID: Int?
-    @State private var manualLeadingEpisodeID: Int?
-    @State private var isShelfTitleLifted: Bool = false
+    // MARK: - Hero Section
 
-    /// 当前停留在视口最左侧（文案正下方）的集数 ID
-    private var effectiveLeadingEpisodeID: Int? {
-        manualLeadingEpisodeID ?? scrolledEpisodeID ?? firstUnwatchedEpisode?.id ?? episodes.first?.id
+    private func heroSection(height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let logoInfo = activeLogoInfo {
+                let boxSize = AnimeDetailMetadataBuilder.logoBoxSize(for: logoInfo.aspectRatio)
+                KFImage(logoInfo.url)
+                    .resizable()
+                    .placeholder {
+                        Color.clear
+                            .frame(width: boxSize.width, height: boxSize.height)
+                    }
+                    .aspectRatio(logoInfo.aspectRatio, contentMode: .fit)
+                    .frame(width: boxSize.width, height: boxSize.height, alignment: .topLeading)
+                    .shadow(color: .black.opacity(0.65), radius: 14, x: 0, y: 6)
+                    .padding(.top, 60)
+                    .padding(.leading, 80)
+            }
+
+            Spacer(minLength: 24)
+
+            HStack(alignment: .bottom, spacing: 40) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if AnimeDetailMetadataBuilder.hasNewEpisodeBadge(episodes: episodes) {
+                        Text("新剧集")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .glassEffect(.regular, in: Capsule())
+                    }
+
+                    Text(displayName)
+                        .font(.system(size: 52, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.55), radius: 8, x: 0, y: 3)
+
+                    let categoryLine = AnimeDetailMetadataBuilder.heroCategoryAndGenresText(subject: subject)
+                    if !categoryLine.isEmpty {
+                        Text(categoryLine)
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                    }
+
+                    Text(infoText)
+                        .font(.system(size: 23))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .lineLimit(2...4)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: 1180, alignment: .leading)
+
+                    heroActionButtons
+                        .padding(.top, 10)
+                }
+
+                Spacer(minLength: 20)
+
+                if score > 0 || count > 0 {
+                    DetailScoreBadgeView(
+                        score: score,
+                        count: count,
+                        rank: rank
+                    )
+                }
+            }
+            .padding(.horizontal, 80)
+            .padding(.bottom, 20)
+        }
+        .frame(height: height, alignment: .bottomLeading)
+        .focusScope(focusNamespace)
+        .focusSection()
     }
 
-    /// 同步更新抬高状态，杜绝任何异步滚动动画导致的脱节或延迟弹跳
-    private func updateTitleLiftState(for episodeID: Int?) {
-        guard let episodeID else {
-            // 焦点是 nil（例如卡片间切换时的过渡瞬态），保持当前高度，绝不误降！
+    private var heroActionButtons: some View {
+        HStack(spacing: 24) {
+            Button(action: handlePlayButtonTap) {
+                Label(playButtonTitle, systemImage: "play.fill")
+                    .font(.system(size: 21, weight: .semibold))
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.glass)
+            .prefersDefaultFocus(true, in: focusNamespace)
+            .focused($focusedField, equals: .playButton)
+
+            Menu {
+                ForEach(subjectCollectionMenuOptions, id: \.rawValue) { option in
+                    Button {
+                        handleSubjectCollectionMenuSelection(option)
+                    } label: {
+                        Label(option.title, systemImage: option.systemImage)
+                    }
+                }
+            } label: {
+                Label(subjectCollectionButtonTitle, systemImage: subjectCollectionButtonSystemImage)
+                    .font(.system(size: 21, weight: .semibold))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.glass)
+            .focused($focusedField, equals: .collectionButton)
+
+            Button(action: { showingFullInfo = true }) {
+                Image(systemName: "info")
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 24, height: 24)
+                    .padding(10)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .focused($focusedField, equals: .infoButton)
+        }
+    }
+
+    @ViewBuilder
+    private var scrolledCenteredHeaderView: some View {
+        if let logoInfo = activeLogoInfo {
+            KFImage(logoInfo.url)
+                .resizable()
+                .aspectRatio(logoInfo.aspectRatio, contentMode: .fit)
+                .frame(maxWidth: 560, maxHeight: 110, alignment: .center)
+                .shadow(color: .black.opacity(0.6), radius: 10, x: 0, y: 4)
+        } else {
+            Text(displayName)
+                .font(.system(size: 42, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 120)
+                .shadow(color: .black.opacity(0.6), radius: 8, x: 0, y: 3)
+        }
+    }
+
+    // MARK: - Content Sections
+
+    private func episodesSection(headerOpacity: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("剧集列表")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 80)
+                .opacity(isShelfTitleLifted ? 1 : headerOpacity)
+                .offset(y: isShelfTitleLifted ? -16 : 0)
+                .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isShelfTitleLifted)
+
+            ScrollViewReader { scrollProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 28) {
+                        if isEpisodesLoading && episodes.isEmpty {
+                            ForEach(0..<6, id: \.self) { _ in
+                                EpisodeSkeletonCardView()
+                            }
+                        } else {
+                            ForEach(episodes, id: \.id) { episode in
+                                EpisodeCardView(
+                                    episodeInfo: episode,
+                                    sessionTitle: displayName,
+                                    stillURL: episodeStills[episode.id],
+                                    isWatched: effectiveIsWatched(for: episode),
+                                    isFocused: focusedEpisodeID == episode.id,
+                                    onOpenPlayer: {
+                                        handleEpisodeCardTap(episode)
+                                    },
+                                    onToggleWatched: {
+                                        handleEpisodeWatchToggle(episode)
+                                    }
+                                )
+                                .id(episode.id)
+                                .focused($focusedEpisodeID, equals: episode.id)
+                            }
+                        }
+                    }
+                    .padding(.top, 22)
+                    .padding(.bottom, 36)
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, 80, for: .scrollContent)
+                .scrollPosition(id: $scrolledEpisodeID)
+                .onChange(of: scrolledEpisodeID) { _, newScrolledID in
+                    guard let newScrolledID else { return }
+                    manualLeadingEpisodeID = newScrolledID
+                    updateTitleLiftState(for: focusedEpisodeID)
+                }
+                .onChange(of: focusedEpisodeID) { _, newID in
+                    if newID != nil {
+                        dropShelfTitles(except: .episodes)
+                    }
+                    updateTitleLiftState(for: newID)
+                }
+                .onChange(of: firstUnwatchedEpisode?.id) { _, episodeID in
+                    guard let episodeID else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo(episodeID, anchor: .leading)
+                    }
+                }
+                .onAppear {
+                    guard let episodeID = firstUnwatchedEpisode?.id else { return }
+                    DispatchQueue.main.async {
+                        scrollProxy.scrollTo(episodeID, anchor: .leading)
+                    }
+                }
+            }
+        }
+        .focusSection()
+    }
+
+    private var relatedSubjectsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("关联条目")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 80)
+                .offset(y: isRelatedTitleLifted ? -16 : 0)
+                .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isRelatedTitleLifted)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 40) {
+                    ForEach(relatedSubjects) { item in
+                        DetailRelatedSubjectCardView(
+                            item: item,
+                            isFocused: focusedRelatedSubjectID == item.id
+                        ) {
+                            guard item.type == 2 else { return }
+                            openAnimeDetail(item.id)
+                        }
+                        .id(item.id)
+                        .focused($focusedRelatedSubjectID, equals: item.id)
+                    }
+                }
+                .padding(.top, 22)
+                .padding(.bottom, 36)
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 80, for: .scrollContent)
+            .scrollPosition(id: $scrolledRelatedSubjectID)
+            .onChange(of: scrolledRelatedSubjectID) { _, newScrolledID in
+                guard let newScrolledID else { return }
+                manualLeadingRelatedSubjectID = newScrolledID
+                updateRelatedTitleLiftState(for: focusedRelatedSubjectID)
+            }
+            .onChange(of: focusedRelatedSubjectID) { _, newID in
+                if newID != nil {
+                    dropShelfTitles(except: .related)
+                }
+                updateRelatedTitleLiftState(for: newID)
+            }
+        }
+        .focusSection()
+    }
+
+    private var charactersSection: some View {
+        let displayedCharacters = Array(characters.prefix(30))
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("角色与声优")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 80)
+                .offset(y: isCharactersTitleLifted ? -16 : 0)
+                .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCharactersTitleLifted)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 50) {
+                    ForEach(displayedCharacters) { character in
+                        DetailCircularPersonCardView(
+                            imageURL: character.images?.preferredURL,
+                            primaryText: character.name,
+                            secondaryText: character.primaryActorName ?? (character.relation.isEmpty ? nil : character.relation),
+                            isFocused: focusedCharacterID == character.id
+                        )
+                        .id(character.id)
+                        .focused($focusedCharacterID, equals: character.id)
+                    }
+                }
+                .padding(.top, 22)
+                .padding(.bottom, 36)
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 80, for: .scrollContent)
+            .scrollPosition(id: $scrolledCharacterID)
+            .onChange(of: scrolledCharacterID) { _, newScrolledID in
+                guard let newScrolledID else { return }
+                manualLeadingCharacterID = newScrolledID
+                updateCharactersTitleLiftState(for: focusedCharacterID, in: displayedCharacters)
+            }
+            .onChange(of: focusedCharacterID) { _, newID in
+                if newID != nil {
+                    dropShelfTitles(except: .characters)
+                }
+                updateCharactersTitleLiftState(for: newID, in: displayedCharacters)
+            }
+        }
+        .focusSection()
+    }
+
+    private var staffSection: some View {
+        let displayedPersons = Array(dedupedPersons.prefix(30))
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("制作人员")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 80)
+                .offset(y: isStaffTitleLifted ? -16 : 0)
+                .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isStaffTitleLifted)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 50) {
+                    ForEach(displayedPersons, id: \.uniqueKey) { person in
+                        DetailCircularPersonCardView(
+                            imageURL: person.images?.preferredURL,
+                            primaryText: person.name,
+                            secondaryText: person.relation.isEmpty ? nil : person.relation,
+                            isFocused: focusedStaffKey == person.uniqueKey
+                        )
+                        .id(person.uniqueKey)
+                        .focused($focusedStaffKey, equals: person.uniqueKey)
+                    }
+                }
+                .padding(.top, 22)
+                .padding(.bottom, 36)
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 80, for: .scrollContent)
+            .scrollPosition(id: $scrolledStaffKey)
+            .onChange(of: scrolledStaffKey) { _, newScrolledKey in
+                guard let newScrolledKey else { return }
+                manualLeadingStaffKey = newScrolledKey
+                updateStaffTitleLiftState(for: focusedStaffKey, in: displayedPersons)
+            }
+            .onChange(of: focusedStaffKey) { _, newKey in
+                if newKey != nil {
+                    dropShelfTitles(except: .staff)
+                }
+                updateStaffTitleLiftState(for: newKey, in: displayedPersons)
+            }
+        }
+        .focusSection()
+    }
+
+    private var commentsSection: some View {
+        let orderedCommentIDs: [CommentShelfItemID] =
+            comments.map { .comment($0.id) } + (comments.count < commentsTotal ? [.loadMore] : [])
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text("番剧吐槽")
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundStyle(.white)
+
+                if commentsTotal > 0 {
+                    Text("\(commentsTotal)条评价")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .padding(.horizontal, 80)
+            .offset(y: isCommentsTitleLifted ? -16 : 0)
+            .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCommentsTitleLifted)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 30) {
+                    ForEach(comments) { item in
+                        DetailCommentCardView(comment: item) {
+                            selectedCommentForSheet = item
+                        }
+                        .id(CommentShelfItemID.comment(item.id))
+                        .focused($focusedCommentID, equals: .comment(item.id))
+                    }
+
+                    if comments.count < commentsTotal {
+                        Button {
+                            Task {
+                                await loadMoreComments()
+                            }
+                        } label: {
+                            VStack(spacing: 12) {
+                                if isLoadingMoreComments {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.system(size: 36, weight: .semibold))
+                                    Text("加载更多吐槽")
+                                        .font(.headline)
+                                }
+                            }
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 240, height: 230)
+                            .background(Color.white.opacity(0.1))
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        }
+                        .buttonStyle(.card)
+                        .id(CommentShelfItemID.loadMore)
+                        .focused($focusedCommentID, equals: .loadMore)
+                    }
+                }
+                .padding(.top, 22)
+                .padding(.bottom, 26)
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 80, for: .scrollContent)
+            .scrollPosition(id: $scrolledCommentID)
+            .onChange(of: scrolledCommentID) { _, newScrolledID in
+                guard let newScrolledID else { return }
+                manualLeadingCommentID = newScrolledID
+                updateCommentsTitleLiftState(for: focusedCommentID, orderedIDs: orderedCommentIDs)
+            }
+            .onChange(of: focusedCommentID) { _, newID in
+                if newID != nil {
+                    dropShelfTitles(except: .comments)
+                }
+                updateCommentsTitleLiftState(for: newID, orderedIDs: orderedCommentIDs)
+            }
+        }
+        .focusSection()
+    }
+
+    private var fullInfoSheetView: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(displayName)
+                    .font(.title.bold())
+
+                if !originalTitle.isEmpty && originalTitle != displayName {
+                    Text(originalTitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            ScrollView {
+                Text(infoText)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack {
+                Spacer()
+                Button("关闭") {
+                    showingFullInfo = false
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+            }
+        }
+        .padding(60)
+    }
+
+    // MARK: - Shelf Title Lift Logic
+
+    private func dropShelfTitles(except activeShelf: DetailShelfKind? = nil) {
+        if activeShelf != .episodes, isShelfTitleLifted {
+            isShelfTitleLifted = false
+        }
+        if activeShelf != .related, isRelatedTitleLifted {
+            isRelatedTitleLifted = false
+        }
+        if activeShelf != .characters, isCharactersTitleLifted {
+            isCharactersTitleLifted = false
+        }
+        if activeShelf != .staff, isStaffTitleLifted {
+            isStaffTitleLifted = false
+        }
+        if activeShelf != .comments, isCommentsTitleLifted {
+            isCommentsTitleLifted = false
+        }
+    }
+
+    /// 同步更新各横滑列表标题的抬高状态，杜绝异步滚动动画导致的脱节或延迟弹跳
+    private func updateShelfTitleLift<ID: Equatable>(
+        for focusedID: ID?,
+        orderedIDs: [ID],
+        scrolledID: ID?,
+        fallbackLeadingID: ID?,
+        manualLeadingID: inout ID?,
+        isLifted: inout Bool
+    ) {
+        guard let focusedID,
+              let newIndex = orderedIDs.firstIndex(of: focusedID) else {
             return
         }
 
-        guard let newIndex = episodes.firstIndex(where: { $0.id == episodeID }) else {
-            return
-        }
-
-        let leadingID = effectiveLeadingEpisodeID
-        let leadingIndex = episodes.firstIndex(where: { $0.id == leadingID }) ?? 0
+        let effectiveLeadingID = manualLeadingID ?? scrolledID ?? fallbackLeadingID ?? orderedIDs.first
+        let leadingIndex = effectiveLeadingID.flatMap { orderedIDs.firstIndex(of: $0) } ?? 0
 
         if newIndex <= leadingIndex {
-            // 焦点移动到当前首张卡片，或往左翻超越了原首张卡片：
-            // 同步将该卡片确立为新的 leading 卡片，状态同步升起/保持升起，0ms 延迟，杜绝脱节！
-            manualLeadingEpisodeID = episodeID
-            if !isShelfTitleLifted {
-                isShelfTitleLifted = true
+            manualLeadingID = focusedID
+            if !isLifted {
+                isLifted = true
             }
-        } else {
-            // 焦点在首张卡片右侧（非正下方），标题平滑落下
-            if isShelfTitleLifted {
-                isShelfTitleLifted = false
-            }
+        } else if isLifted {
+            isLifted = false
         }
     }
 
-    private var isDescriptionFocused: Bool {
-        focusedField == "description"
+    private func updateTitleLiftState(for episodeID: Int?) {
+        updateShelfTitleLift(
+            for: episodeID,
+            orderedIDs: episodes.map(\.id),
+            scrolledID: scrolledEpisodeID,
+            fallbackLeadingID: firstUnwatchedEpisode?.id,
+            manualLeadingID: &manualLeadingEpisodeID,
+            isLifted: &isShelfTitleLifted
+        )
     }
+
+    private func updateRelatedTitleLiftState(for subjectID: Int?) {
+        updateShelfTitleLift(
+            for: subjectID,
+            orderedIDs: relatedSubjects.map(\.id),
+            scrolledID: scrolledRelatedSubjectID,
+            fallbackLeadingID: relatedSubjects.first?.id,
+            manualLeadingID: &manualLeadingRelatedSubjectID,
+            isLifted: &isRelatedTitleLifted
+        )
+    }
+
+    private func updateCharactersTitleLiftState(
+        for characterID: Int?,
+        in displayedCharacters: [BgmRelatedCharacterDTO]
+    ) {
+        updateShelfTitleLift(
+            for: characterID,
+            orderedIDs: displayedCharacters.map(\.id),
+            scrolledID: scrolledCharacterID,
+            fallbackLeadingID: displayedCharacters.first?.id,
+            manualLeadingID: &manualLeadingCharacterID,
+            isLifted: &isCharactersTitleLifted
+        )
+    }
+
+    private func updateStaffTitleLiftState(
+        for personKey: String?,
+        in displayedPersons: [BgmRelatedPersonDTO]
+    ) {
+        updateShelfTitleLift(
+            for: personKey,
+            orderedIDs: displayedPersons.map(\.uniqueKey),
+            scrolledID: scrolledStaffKey,
+            fallbackLeadingID: displayedPersons.first?.uniqueKey,
+            manualLeadingID: &manualLeadingStaffKey,
+            isLifted: &isStaffTitleLifted
+        )
+    }
+
+    private func updateCommentsTitleLiftState(
+        for commentID: CommentShelfItemID?,
+        orderedIDs: [CommentShelfItemID]
+    ) {
+        updateShelfTitleLift(
+            for: commentID,
+            orderedIDs: orderedIDs,
+            scrolledID: scrolledCommentID,
+            fallbackLeadingID: orderedIDs.first,
+            manualLeadingID: &manualLeadingCommentID,
+            isLifted: &isCommentsTitleLifted
+        )
+    }
+
+    // MARK: - Computed Display Metadata
 
     private enum TitleDisplayMode: Equatable {
         case chineseLogo(url: URL, aspectRatio: Double)
@@ -485,29 +864,25 @@ struct AnimeDetailView: View {
 
     private var titleDisplayMode: TitleDisplayMode {
         if let logos = mapEntry?.logos {
-            // 优先级 1: 中文 logo
             if let zh = logos.logos["zh"],
                let url = URL(string: "https://image.tmdb.org/t/p/w500" + zh.filePath) {
                 return .chineseLogo(url: url, aspectRatio: zh.aspectRatio)
             }
-            // 优先级 2: 原始语言 logo
             let origLang = logos.originalLanguage ?? "ja"
             if let orig = logos.logos[origLang],
                let url = URL(string: "https://image.tmdb.org/t/p/w500" + orig.filePath) {
                 return .originalLogo(url: url, aspectRatio: orig.aspectRatio)
             }
         }
-        // 优先级 3: 纯文字标题
         return .text(displayName)
     }
 
-    private var secondaryTitleText: String {
+    private var activeLogoInfo: (url: URL, aspectRatio: Double)? {
         switch titleDisplayMode {
-        case .originalLogo:
-            // 在展示原始语言logo时展示中文标题
-            return displayName
-        case .chineseLogo, .text:
-            return originalTitle
+        case .chineseLogo(let url, let aspect), .originalLogo(let url, let aspect):
+            return (url, aspect)
+        case .text:
+            return nil
         }
     }
 
@@ -526,15 +901,6 @@ struct AnimeDetailView: View {
         return "暂无简介"
     }
 
-    private var typeText: String {
-        guard let type = subject?.type else { return "UNKNOWN" }
-        switch type {
-        case 2: return "TV"
-        case 6: return "LIVE"
-        default: return "TYPE\(type)"
-        }
-    }
-
     private var score: Double {
         subject?.rating.score ?? 0
     }
@@ -545,13 +911,6 @@ struct AnimeDetailView: View {
 
     private var rank: Int {
         subject?.rating.rank ?? 0
-    }
-
-    private var startDate: Date? {
-        guard let dateString = subject?.date, !dateString.isEmpty else { return nil }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: dateString)
     }
 
     private var watchedEpisodeIDs: Set<Int> {
@@ -580,7 +939,7 @@ struct AnimeDetailView: View {
 
     private var playButtonTitle: String {
         guard hasWatchedRecord, !allEpisodesWatched, let episode = firstUnwatchedEpisode else {
-            return "开始播放"
+            return "立刻播放"
         }
         return "继续播放第\(formattedEpisodeNumber(for: episode))集"
     }
@@ -608,7 +967,7 @@ struct AnimeDetailView: View {
     private var subjectCollectionButtonSystemImage: String {
         guard let collectionType = subjectCollectionType,
               let subjectCollectionType = SubjectCollectionType(rawValue: collectionType) else {
-            return "star"
+            return "star.fill"
         }
 
         switch subjectCollectionType {
@@ -628,6 +987,8 @@ struct AnimeDetailView: View {
     private var subjectCollectionMenuOptions: [SubjectCollectionType] {
         [.wish, .watching, .collected, .onHold, .dropped]
     }
+
+    // MARK: - Data Loading & Actions
 
     private func loadData() async {
         let bgmRepo = BangumiRepository()
@@ -649,7 +1010,6 @@ struct AnimeDetailView: View {
             let detail = try await bgmRepo.getSubject(subjectID: bgmId)
             await MainActor.run {
                 subject = detail
-                // Fallback: use Bangumi large image first.
                 if let large = detail.images?.large {
                     backdropURL = URL(string: large)
                 }
@@ -660,7 +1020,6 @@ struct AnimeDetailView: View {
             let entry = await TmdbSubjectMapManager.shared.lookup(subjectId: bgmId)
             await MainActor.run {
                 self.mapEntry = entry
-                // Prefer TMDB backdrop; keep BGM image when TMDB fails.
                 if !backdrop.isEmpty {
                     backdropURL = URL(string: backdrop)
                 }
@@ -676,7 +1035,6 @@ struct AnimeDetailView: View {
                 episodes = response.data
                 isEpisodesLoading = false
             }
-            // 异步并发拉取分集剧照
             Task {
                 let stills = await TMDBEpisodeStillRepository.shared.getEpisodeStills(
                     subjectId: bgmId,
@@ -692,19 +1050,24 @@ struct AnimeDetailView: View {
             print("Failed to load episodes: \(error)")
         }
 
-        // 异步并发拉取演职员与吐槽箱
+        // 异步并发拉取关联条目、演职员与吐槽箱
         Task {
+            async let relatedTask = try? bgmRepo.getRelatedSubjects(subjectID: bgmId)
             async let charactersTask = try? bgmRepo.getSubjectCharacters(subjectID: bgmId)
             async let personsTask = try? bgmRepo.getSubjectPersons(subjectID: bgmId)
             async let commentsTask = try? bgmRepo.getSubjectComments(subjectID: bgmId, limit: 20, offset: 0)
 
-            let (fetchedCharacters, fetchedPersons, fetchedComments) = await (
+            let (fetchedRelated, fetchedCharacters, fetchedPersons, fetchedComments) = await (
+                relatedTask,
                 charactersTask,
                 personsTask,
                 commentsTask
             )
 
             await MainActor.run {
+                if let fetchedRelated {
+                    self.relatedSubjects = AnimeDetailMetadataBuilder.prepareRelatedSubjects(fetchedRelated)
+                }
                 if let fetchedCharacters {
                     self.characters = fetchedCharacters
                 }
@@ -1016,266 +1379,6 @@ struct AnimeDetailView: View {
             print("Failed to load more comments: \(error)")
         }
     }
-
-}
-
-// MARK: - Cast, Staff & Comments Cards
-
-private struct DetailCharacterCardView: View {
-    let character: BgmRelatedCharacterDTO
-
-    var body: some View {
-        Button(action: {}) {
-            VStack(alignment: .leading, spacing: 0) {
-                Color.white.opacity(0.08)
-                    .frame(width: 200, height: 240)
-                    .overlay(alignment: .top) {
-                        KFImage(character.images?.preferredURL)
-                            .placeholder {
-                                ZStack {
-                                    Color.white.opacity(0.1)
-                                    Image(systemName: "person.fill")
-                                        .font(.title)
-                                        .foregroundStyle(.white.opacity(0.35))
-                                }
-                                .frame(width: 200, height: 240)
-                            }
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 200, height: 240, alignment: .top)
-                    }
-                    .clipped()
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(character.name)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    if let cv = character.primaryActorName, !cv.isEmpty {
-                        Text("CV: \(cv)")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.7))
-                            .lineLimit(1)
-                    } else if !character.relation.isEmpty {
-                        Text(character.relation)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.6))
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(width: 200, alignment: .leading)
-                .background(.ultraThinMaterial)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.card)
-        .frame(width: 200)
-    }
-}
-
-private struct DetailStaffCardView: View {
-    let person: BgmRelatedPersonDTO
-
-    var body: some View {
-        Button(action: {}) {
-            HStack(spacing: 14) {
-                Color.white.opacity(0.12)
-                    .frame(width: 68, height: 68)
-                    .overlay(alignment: .top) {
-                        KFImage(person.images?.preferredURL)
-                            .placeholder {
-                                ZStack {
-                                    Color.white.opacity(0.12)
-                                    Image(systemName: "person.crop.circle")
-                                        .font(.title2)
-                                        .foregroundStyle(.white.opacity(0.45))
-                                }
-                                .frame(width: 68, height: 68)
-                            }
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 68, height: 68, alignment: .top)
-                    }
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(person.name)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    if !person.relation.isEmpty {
-                        Text(person.relation)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(width: 300, height: 96, alignment: .leading)
-            .background(Color.white.opacity(0.1))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.card)
-        .frame(width: 300)
-    }
-}
-
-private struct DetailCommentCardView: View {
-    let comment: BgmSubjectCommentDTO
-    let action: () -> Void
-
-    private var dateText: String {
-        guard comment.updatedAt > 0 else { return "" }
-        let date = Date(timeIntervalSince1970: TimeInterval(comment.updatedAt))
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
-    }
-
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    KFImage(comment.user.avatar?.preferredURL)
-                        .resizable()
-                        .placeholder {
-                            Image(systemName: "person.crop.circle.fill")
-                                .resizable()
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 40, height: 40)
-                        .clipShape(Circle())
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(comment.user.displayName)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-
-                        HStack(spacing: 8) {
-                            if !comment.collectionLabel.isEmpty {
-                                Text(comment.collectionLabel)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.75))
-                            }
-                            if !dateText.isEmpty {
-                                Text(dateText)
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.5))
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if comment.rate > 0 {
-                        HStack(spacing: 4) {
-                            Image(systemName: "star.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.yellow)
-                            Text("\(comment.rate)")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
-                    }
-                }
-
-                Text(comment.comment)
-                    .font(.callout)
-                    .foregroundStyle(.white.opacity(0.88))
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer(minLength: 0)
-            }
-            .padding(20)
-            .frame(width: 460, height: 228, alignment: .topLeading)
-            .background(Color.white.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        }
-        .buttonStyle(.card)
-        .frame(width: 460)
-    }
-}
-
-private struct DetailCommentReaderSheet: View {
-    let comment: BgmSubjectCommentDTO
-    let onClose: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            HStack(spacing: 16) {
-                KFImage(comment.user.avatar?.preferredURL)
-                    .resizable()
-                    .placeholder {
-                        Image(systemName: "person.crop.circle.fill")
-                            .resizable()
-                            .foregroundStyle(.white.opacity(0.5))
-                    }
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 56, height: 56)
-                    .clipShape(Circle())
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(comment.user.displayName)
-                        .font(.title3.weight(.bold))
-                    if !comment.collectionLabel.isEmpty {
-                        Text(comment.collectionLabel)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                if comment.rate > 0 {
-                    Label("\(comment.rate) / 10", systemImage: "star.fill")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.yellow)
-                }
-            }
-
-            ScrollView {
-                Text(comment.comment)
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                Spacer()
-                Button("关闭", action: onClose)
-                    .buttonStyle(.borderedProminent)
-                Spacer()
-            }
-        }
-        .padding(60)
-    }
-}
-
-// 辅助小组件：标签
-struct BadgeView: View {
-    let text: String
-    var body: some View {
-        Text(text)
-            .font(.caption.bold())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.white.opacity(0.2))
-            .cornerRadius(4)
-    }
 }
 
 private extension SubjectCollectionType {
@@ -1310,61 +1413,59 @@ private extension SubjectCollectionType {
     }
 }
 
-
 extension SelectorMediaSourceArguments {
     static var mock: SelectorMediaSourceArguments {
         let json = #"""
 {
-          "name": "omofun111",
-          "description": "直连，来自omofun动漫视频网，导航：https://enlienli.link/",
-          "iconUrl": "https://enlienli.link/upload/mxprocms/20230707-1/49f4b8a7fd5cbf77ffcfa7a52e755675.gif",
-          "searchConfig": {
-            "searchUrl": "https://enlienli.link/vod/search.html?wd={keyword}",
-            "searchUseOnlyFirstWord": true,
-            "subjectFormatId": "a",
-            "selectorSubjectFormatA": {
-              "selectLists": ".module-card-item>.module-card-item-info>.module-card-item-title>a",
-              "preferShorterName": false
-            },
-            "channelFormatId": "index-grouped",
-            "selectorChannelFormatFlattened": {
-              "selectChannelNames": "div>div>div>div>div>div.module-tab-items-box>.module-tab-item>span",
-              "matchChannelName": "(?!高清线路3)",
-              "selectEpisodeLists": ".module-play-list-content",
-              "selectEpisodesFromList": "a",
-              "selectEpisodeLinksFromList": "",
-              "matchEpisodeSortFromName": "第\\s*(?<ep>.+)\\s*[话集]"
-            },
-            "defaultResolution": "1080P",
-            "defaultSubtitleLanguage": "CHS",
-            "onlySupportsPlayers": [],
-            "selectMedia": {
-              "distinguishSubjectName": true,
-              "distinguishChannelName": true
-            },
-            "matchVideo": {
-              "enableNestedUrl": true,
-              "matchNestedUrl": "$^",
-              "matchVideoUrl": "(^http(s)?:\\/\\/(?!.*http).+\\.(mp4|m3u8|flv|mkv))|(url=(?<v>http(s)?:\\/\\/.+\\.(mp4|m3u8|flv|mkv)))|(^http(s)?:\\/\\/(?!.*http).+(sign\\.bytetos|sign\\.byteimg|mcloud\\.139|cloudflarestorage|tos-cn)\\.com(?!.*\\.ts).+(-expires|-signature))|((bilivideo|akamaized|szbdyd)\\.com(?!.*\\.ts))|(\\/video\\/tos\\/alisg\\/)|(\\/video\\/.*mime_type=video)",
-              "cookies": "",
-              "addHeadersToVideo": {
-                "referer": "",
-"userAgent":""
-              }
-            }
-          },
-          "tier": 0
-        }
+  "name": "omofun111",
+  "description": "直连，来自omofun动漫视频网，导航：https://enlienli.link/",
+  "iconUrl": "https://enlienli.link/upload/mxprocms/20230707-1/49f4b8a7fd5cbf77ffcfa7a52e755675.gif",
+  "searchConfig": {
+    "searchUrl": "https://enlienli.link/vod/search.html?wd={keyword}",
+    "searchUseOnlyFirstWord": true,
+    "subjectFormatId": "a",
+    "selectorSubjectFormatA": {
+      "selectLists": ".module-card-item>.module-card-item-info>.module-card-item-title>a",
+      "preferShorterName": false
+    },
+    "channelFormatId": "index-grouped",
+    "selectorChannelFormatFlattened": {
+      "selectChannelNames": "div>div>div>div>div>div.module-tab-items-box>.module-tab-item>span",
+      "matchChannelName": "(?!高清线路3)",
+      "selectEpisodeLists": ".module-play-list-content",
+      "selectEpisodesFromList": "a",
+      "selectEpisodeLinksFromList": "",
+      "matchEpisodeSortFromName": "第\\s*(?<ep>.+)\\s*[话集]"
+    },
+    "defaultResolution": "1080P",
+    "defaultSubtitleLanguage": "CHS",
+    "onlySupportsPlayers": [],
+    "selectMedia": {
+      "distinguishSubjectName": true,
+      "distinguishChannelName": true
+    },
+    "matchVideo": {
+      "enableNestedUrl": true,
+      "matchNestedUrl": "$^",
+      "matchVideoUrl": "(^http(s)?:\\/\\/(?!.*http).+\\.(mp4|m3u8|flv|mkv))|(url=(?<v>http(s)?:\\/\\/.+\\.(mp4|m3u8|flv|mkv)))|(^http(s)?:\\/\\/(?!.*http).+(sign\\.bytetos|sign\\.byteimg|mcloud\\.139|cloudflarestorage|tos-cn)\\.com(?!.*\\.ts).+(-expires|-signature))|((bilivideo|akamaized|szbdyd)\\.com(?!.*\\.ts))|(\\/video\\/tos\\/alisg\\/)|(\\/video\\/.*mime_type=video)",
+      "cookies": "",
+      "addHeadersToVideo": {
+        "referer": "",
+        "userAgent":""
+      }
+    }
+  },
+  "tier": 0
+}
 """#.data(using: .utf8)!
-        
+
         return try! JSONDecoder().decode(SelectorMediaSourceArguments.self, from: json)
     }
 }
 
-
 struct AnimeDetailView_Previews: PreviewProvider {
     static var previews: some View {
         AnimeDetailView(bgmId: 515759, openEpisodePlayer: { _, _, _, _ in })
-        .previewDevice("Apple TV 4K (3rd generation)")
+            .previewDevice("Apple TV 4K (3rd generation)")
     }
 }

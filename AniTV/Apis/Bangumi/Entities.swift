@@ -295,7 +295,98 @@ struct BgmUserEpisodeCollectionDTO: Codable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Subject Detail DTO (GET /v0/subjects/{subjectID})
+// MARK: - Subject Infobox & Detail DTO (GET /v0/subjects/{subjectID})
+
+nonisolated struct SubjectInfoboxKV: Codable, Sendable, Equatable {
+    let k: String?
+    let v: String
+
+    enum CodingKeys: String, CodingKey {
+        case k, v
+    }
+
+    init(k: String? = nil, v: String) {
+        self.k = k
+        self.v = v
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.k = try? container.decodeIfPresent(String.self, forKey: .k)
+        self.v = (try? container.decode(String.self, forKey: .v)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(k, forKey: .k)
+        try container.encode(v, forKey: .v)
+    }
+}
+
+nonisolated enum SubjectInfoboxValue: Codable, Sendable, Equatable {
+    case string(String)
+    case list([SubjectInfoboxKV])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+        } else if let listValue = try? container.decode([SubjectInfoboxKV].self) {
+            self = .list(listValue)
+        } else {
+            self = .string("")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value):
+            try container.encode(value)
+        case .list(let list):
+            try container.encode(list)
+        }
+    }
+}
+
+nonisolated struct SubjectInfoboxItemDTO: Codable, Sendable, Equatable {
+    let key: String
+    let value: SubjectInfoboxValue
+
+    var displayText: String {
+        switch value {
+        case .string(let stringValue):
+            return stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .list(let items):
+            return items
+                .map { $0.v.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "、")
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, value
+    }
+
+    init(key: String, value: SubjectInfoboxValue) {
+        self.key = key
+        self.value = value
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = (try? container.decode(String.self, forKey: .key)) ?? ""
+        self.value = (try? container.decode(SubjectInfoboxValue.self, forKey: .value)) ?? .string("")
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(key, forKey: .key)
+        try container.encode(value, forKey: .value)
+    }
+}
+
 struct SubjectDetailDTO: Codable, Identifiable, Sendable {
     let id: Int
     let type: Int
@@ -313,13 +404,56 @@ struct SubjectDetailDTO: Codable, Identifiable, Sendable {
     let rating: SubjectRating
     let collection: SubjectCollectionDTO?
     let tags: [SubjectTagDTO]?
+    let metaTags: [String]?
+    let infobox: [SubjectInfoboxItemDTO]?
 
     var info: String { summary }
 
     enum CodingKeys: String, CodingKey {
-        case id, type, name, summary, nsfw, locked, date, platform, images, volumes, eps, rating, collection, tags
+        case id, type, name, summary, nsfw, locked, date, platform, images, volumes, eps, rating, collection, tags, infobox
         case nameCN = "name_cn"
         case totalEpisodes = "total_episodes"
+        case metaTags = "meta_tags"
+    }
+
+    nonisolated init(
+        id: Int,
+        type: Int = 2,
+        name: String,
+        nameCN: String = "",
+        summary: String = "",
+        nsfw: Bool = false,
+        locked: Bool = false,
+        date: String? = nil,
+        platform: String? = nil,
+        images: SubjectImages? = nil,
+        volumes: Int? = nil,
+        eps: Int? = nil,
+        totalEpisodes: Int? = nil,
+        rating: SubjectRating = SubjectRating(rank: 0, score: 0, total: 0),
+        collection: SubjectCollectionDTO? = nil,
+        tags: [SubjectTagDTO]? = nil,
+        metaTags: [String]? = nil,
+        infobox: [SubjectInfoboxItemDTO]? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.nameCN = nameCN
+        self.summary = summary
+        self.nsfw = nsfw
+        self.locked = locked
+        self.date = date
+        self.platform = platform
+        self.images = images
+        self.volumes = volumes
+        self.eps = eps
+        self.totalEpisodes = totalEpisodes
+        self.rating = rating
+        self.collection = collection
+        self.tags = tags
+        self.metaTags = metaTags
+        self.infobox = infobox
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -340,6 +474,8 @@ struct SubjectDetailDTO: Codable, Identifiable, Sendable {
         self.rating = (try? container.decode(SubjectRating.self, forKey: .rating)) ?? SubjectRating(rank: 0, score: 0, total: 0)
         self.collection = try? container.decodeIfPresent(SubjectCollectionDTO.self, forKey: .collection)
         self.tags = try? container.decodeIfPresent([SubjectTagDTO].self, forKey: .tags)
+        self.metaTags = try? container.decodeIfPresent([String].self, forKey: .metaTags)
+        self.infobox = try? container.decodeIfPresent([SubjectInfoboxItemDTO].self, forKey: .infobox)
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -360,6 +496,8 @@ struct SubjectDetailDTO: Codable, Identifiable, Sendable {
         try container.encode(rating, forKey: .rating)
         try container.encodeIfPresent(collection, forKey: .collection)
         try container.encodeIfPresent(tags, forKey: .tags)
+        try container.encodeIfPresent(metaTags, forKey: .metaTags)
+        try container.encodeIfPresent(infobox, forKey: .infobox)
     }
 }
 
@@ -369,6 +507,76 @@ typealias SubjectCollectionDTO = [String: Int]
 struct SubjectTagDTO: Codable, Sendable {
     let count: Int
     let name: String
+}
+
+// MARK: - Related Subjects (GET /v0/subjects/{subjectID}/subjects)
+nonisolated struct BgmRelatedSubjectDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let type: Int
+    let name: String
+    let nameCN: String
+    let relation: String
+    let images: SubjectImages?
+
+    var displayTitle: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? name : trimmedCN
+    }
+
+    var posterURL: URL? {
+        for candidate in [images?.large, images?.common, images?.medium] {
+            if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let secureRaw = raw.hasPrefix("http://")
+                    ? "https://" + raw.dropFirst("http://".count)
+                    : raw
+                if let url = URL(string: secureRaw) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, name, relation, images
+        case nameCN = "name_cn"
+    }
+
+    init(
+        id: Int,
+        type: Int = 2,
+        name: String,
+        nameCN: String = "",
+        relation: String = "",
+        images: SubjectImages? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.nameCN = nameCN
+        self.relation = relation
+        self.images = images
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.relation = (try? container.decode(String.self, forKey: .relation)) ?? ""
+        self.images = try? container.decodeIfPresent(SubjectImages.self, forKey: .images)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(type, forKey: .type)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encode(relation, forKey: .relation)
+        try container.encodeIfPresent(images, forKey: .images)
+    }
 }
 
 

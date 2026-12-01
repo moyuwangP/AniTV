@@ -14,58 +14,102 @@ struct EpisodeCardView: View {
     let sessionTitle: String
     let stillURL: URL? // 单集截图
     let isWatched: Bool
+    var isFocused: Bool = false
     let onOpenPlayer: () -> Void
     let onToggleWatched: () -> Void
-    
+
+    private var formattedEpisodeNumber: String {
+        let value = episodeInfo.ep > 0 ? episodeInfo.ep : episodeInfo.sort
+        if value.rounded() == value {
+            return String(Int(value))
+        }
+        return String(value)
+    }
+
+    private var episodeTitleLine: String {
+        let cnTitle = episodeInfo.nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = episodeInfo.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = cnTitle.isEmpty ? rawTitle : cnTitle
+        if resolvedTitle.isEmpty {
+            return "第 \(formattedEpisodeNumber) 集"
+        }
+        return "第 \(formattedEpisodeNumber) 集：\(resolvedTitle)"
+    }
+
+    private var cleanedSynopsis: String {
+        let synopsis = AnimeDetailMetadataBuilder.cleanedEpisodeSynopsis(episodeInfo.desc)
+        return synopsis.isEmpty ? " " : synopsis
+    }
+
+    private var formattedAirdate: String {
+        let dateText = AnimeDetailMetadataBuilder.formatEpisodeAirdate(episodeInfo.airdate)
+        return dateText.isEmpty ? " " : dateText
+    }
+
     var body: some View {
-        Button(action: onOpenPlayer) {
-            VStack(alignment: .leading, spacing: 0) {
-                if let stillURL {
-                    KFImage(stillURL)
-                        .resizable()
-                        .placeholder {
-                            placeholderView
-                        }
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 320, height: 180) // 经典的 16:9 尺寸
-                        .clipped()
-                } else {
-                    placeholderView
-                        .frame(width: 320, height: 180)
+        VStack(alignment: .leading, spacing: 14) {
+            Button(action: onOpenPlayer) {
+                ZStack(alignment: .topTrailing) {
+                    if let stillURL {
+                        KFImage(stillURL)
+                            .resizable()
+                            .placeholder {
+                                placeholderView
+                            }
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 320, height: 180)
+                            .clipped()
+                    } else {
+                        placeholderView
+                            .frame(width: 320, height: 180)
+                    }
+
+                    if isWatched {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(.white, Color.black.opacity(0.6))
+                            .padding(10)
+                    }
                 }
-                
-                
-                // 2. 剧集标题/集数
-                VStack(alignment: .leading) {
-                    Text("\(isWatched ? "✓ " : "")第 \(Int(episodeInfo.ep)) 话")
-                        .font(.caption2)
-                        .fontWeight(.bold)
-                        .opacity(0.8)
-                    
-                    Text(episodeInfo.name)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .opacity(0.6)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.ultraThinMaterial) // 毛玻璃效果
+                .frame(width: 320, height: 180)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
+            .buttonStyle(.card)
+            .contextMenu {
+                Button(isWatched ? "撤销观看状态" : "标记为已观看", action: onToggleWatched)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(episodeTitleLine)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Text(cleanedSynopsis)
+                    .font(.system(size: 18))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(3, reservesSpace: true)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(formattedAirdate)
+                    .font(.system(size: 17))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
+            }
+            .frame(width: 320, alignment: .leading)
+            .offset(y: isFocused ? 14 : 0)
+            .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isFocused)
         }
-        .buttonStyle(.card) // tvOS 自带的卡片样式，自带视差和光效
-        .frame(width: 320)
-        .contextMenu {
-            Button(isWatched ? "撤销观看状态" : "标记为已观看", action: onToggleWatched)
-        }
-        // 注意：使用了 .card 样式后，不需要手动写 scaleEffect，系统会自动处理
+        .frame(width: 320, alignment: .leading)
     }
 
     private var placeholderView: some View {
         ZStack {
-            Color.gray.opacity(0.3)
+            Color.white.opacity(0.12)
             Image(systemName: "photo.badge.questionmark")
                 .font(.title)
-                .foregroundColor(.white.opacity(0.5))
+                .foregroundColor(.white.opacity(0.45))
         }
     }
 }

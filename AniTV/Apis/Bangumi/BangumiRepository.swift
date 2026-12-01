@@ -532,6 +532,14 @@ struct BangumiRepository {
         )
     }
 
+    /// 获取条目关联条目
+    /// GET /v0/subjects/{subjectID}/subjects
+    func getRelatedSubjects(subjectID: Int) async throws -> [BgmRelatedSubjectDTO] {
+        try await client.request(
+            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/subjects")
+        )
+    }
+
     /// 获取条目角色与声优
     /// GET /v0/subjects/{subjectID}/characters
     func getSubjectCharacters(subjectID: Int) async throws -> [BgmRelatedCharacterDTO] {

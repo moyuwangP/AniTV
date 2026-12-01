@@ -107,3 +107,76 @@ struct ScoreView: View {
         }
     }
 }
+
+// MARK: - 详情页右下角紧凑磨砂评分卡
+struct DetailScoreBadgeView: View {
+    let score: Double
+    let count: Int
+    let rank: Int
+
+    private var scoreString: String {
+        String(format: "%.1f", score)
+    }
+
+    private var scoreDescription: String {
+        guard score > 0 else { return "" }
+        let roundedScore = min(max(Int(score.rounded()), 1), 10)
+        let descriptions = [
+            1: "不忍直视",
+            2: "很差",
+            3: "差",
+            4: "较差",
+            5: "不过不失",
+            6: "还行",
+            7: "推荐",
+            8: "力荐",
+            9: "神作",
+            10: "超神作"
+        ]
+        return descriptions[roundedScore] ?? ""
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Text(scoreString)
+                .font(.system(size: 36, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+
+            VStack(alignment: .center, spacing: 4) {
+                StarRatingView(score: score)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                HStack(spacing: 6) {
+                    Text("\(count)人评")
+                    if rank > 0 {
+                        Text("|")
+                        Text("#\(rank)")
+                    }
+                }
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+            }
+
+            if !scoreDescription.isEmpty {
+                Text(scoreDescription)
+                    .font(.system(size: 32, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.black.opacity(0.28))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                }
+        }
+    }
+}
