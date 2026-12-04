@@ -18,18 +18,6 @@ struct OOBEProfileSetupView: View {
     var onAppearAction: (() -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
 
-    private var shouldShowStatusBanner: Bool {
-        if isAuthenticating {
-            return true
-        }
-        let trimmed = statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed != "尚未登录 Bangumi。"
-    }
-
-    private var isFailureStatus: Bool {
-        statusMessage.contains("失败") || statusMessage.contains("失效") || statusMessage.contains("请先填写") || statusMessage.contains("无法") || statusMessage.contains("没有")
-    }
-
     var body: some View {
         GeometryReader { proxy in
             ZStack {
@@ -79,32 +67,6 @@ struct OOBEProfileSetupView: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .lineSpacing(-2)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if shouldShowStatusBanner {
-                    HStack(spacing: 12) {
-                        if isAuthenticating {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: isFailureStatus ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(isFailureStatus ? Color.orange : Color.green)
-                        }
-
-                        Text(statusMessage)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(isFailureStatus ? Color.orange.opacity(0.18) : Color.white.opacity(0.12))
-                    )
-                    .padding(.top, 24)
-                }
             }
 
             Spacer(minLength: 32)

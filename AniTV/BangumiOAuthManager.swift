@@ -16,6 +16,7 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
     static let defaultRedirectURI = "anitv://oauth/bangumi"
     static let sharedClientID = AppConfig.bangumiOAuthClientID
     static let sharedClientSecret = AppConfig.bangumiOAuthClientSecret
+    static let manualAccessTokenExpiresAt = Date(timeIntervalSince1970: 4_102_444_800)
 
     @Published var isAuthenticating = false
     @Published var statusMessage = "尚未登录 Bangumi。"
@@ -31,9 +32,11 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
     private var lanOAuthServer: BangumiLANOAuthServer?
     private var database: DatabaseQueue?
 
-    override init() {
+    init(autoStartLANServer: Bool = true) {
         super.init()
-        ensureLANServerRunning()
+        if autoStartLANServer {
+            ensureLANServerRunning()
+        }
     }
 
     func configure(database: DatabaseQueue) {
@@ -88,6 +91,19 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
                 let stableRedirectURI = String(redirectURI)
                 Task { @MainActor [weak self] in
                     await self?.exchangeLANCodeForToken(code: stableCode, redirectURI: stableRedirectURI)
+                }
+            },
+            onManualAccessToken: { [weak self] token in
+                let stableToken = String(token)
+                guard let self else {
+                    return .failure(OAuthError.managerDeallocated)
+                }
+                do {
+                    let session = try await self.loginWithManualAccessToken(stableToken)
+                    let displayName = session.nickname.isEmpty ? session.username : session.nickname
+                    return .success(displayName)
+                } catch {
+                    return .failure(error)
                 }
             }
         )
@@ -327,27 +343,88 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
         return authenticatedSession
     }
 
+    func loginWithManualAccessToken(
+        _ rawAccessToken: String,
+        fetchCurrentUser: @Sendable (String) async throws -> BangumiCurrentUser = BangumiUserService.fetchCurrentUser
+    ) async throws -> BangumiAuthenticatedSession {
+        let normalizedToken = BangumiLANOAuthServer.normalizeAccessToken(rawAccessToken)
+        guard !normalizedToken.isEmpty else {
+            statusMessage = OAuthError.missingAccessToken.localizedDescription
+            throw OAuthError.missingAccessToken
+        }
+
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+        statusMessage = "正在验证 Access Token…"
+
+        do {
+            let user = try await fetchCurrentUser(normalizedToken)
+            let session = BangumiAuthenticatedSession(
+                bgmUserID: user.id,
+                username: user.username,
+                nickname: user.nickname,
+                avatar: user.avatar?.large ?? user.avatar?.medium ?? user.avatar?.small,
+                accessToken: normalizedToken,
+                refreshToken: nil,
+                tokenType: "Bearer",
+                expiresAt: Self.manualAccessTokenExpiresAt,
+                redirectURI: nil,
+                supportsAutoRefresh: false
+            )
+
+            if let database {
+                _ = try await AniTVDatabase.upsertCurrentUserProfile(
+                    bgmUserID: session.bgmUserID,
+                    username: session.username,
+                    nickname: session.nickname,
+                    avatar: session.avatar,
+                    accessToken: session.accessToken,
+                    refreshToken: nil,
+                    tokenType: session.tokenType,
+                    expiresAt: session.expiresAt,
+                    in: database
+                )
+                try await AniTVDatabase.setBangumiOAuthRefreshBlocked(true, in: database)
+            }
+
+            publish(
+                session: session,
+                rawResponse: "",
+                statusMessage: "Bangumi Access Token 登录成功。",
+                publishAuthenticatedSession: true
+            )
+            return session
+        } catch {
+            statusMessage = "Access Token 登录失败：\(error.localizedDescription)"
+            throw error
+        }
+    }
+
     func refreshAccessTokenIfNeeded(
         in database: DatabaseQueue,
         refreshWindow: TimeInterval = 3 * 24 * 60 * 60,
         now: Date = Date()
     ) async {
         do {
-            guard let profile = try await AniTVDatabase.currentUserProfile(in: database),
-                  (profile.bgmUserID ?? 0) > 0,
-                  let refreshToken = profile.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !refreshToken.isEmpty else {
+            guard let profile = try await AniTVDatabase.currentUserProfile(in: database) else {
                 return
             }
 
-            guard !(try await AniTVDatabase.isBangumiOAuthRefreshBlocked(in: database)) else {
-                print("[BangumiOAuth] Automatic token refresh is blocked until the user logs in again")
+            let isRefreshBlocked = try await AniTVDatabase.isBangumiOAuthRefreshBlocked(in: database)
+            guard Self.shouldAttemptAutomaticRefresh(
+                for: profile,
+                isRefreshBlocked: isRefreshBlocked,
+                refreshWindow: refreshWindow,
+                now: now
+            ),
+                  let refreshToken = profile.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                if isRefreshBlocked {
+                    print("[BangumiOAuth] Automatic token refresh is blocked until the user logs in again via OAuth")
+                }
                 return
             }
 
             let timeUntilExpiry = profile.expiresAt.timeIntervalSince(now)
-            guard timeUntilExpiry <= refreshWindow else { return }
-
             let redirectURIs = try await refreshRedirectURICandidates(in: database)
             print("[BangumiOAuth] Access token expires in \(timeUntilExpiry)s, starting refresh")
 
@@ -384,7 +461,7 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
 
                     publish(
                         session: session,
-                        tokenResponse: tokenResponse,
+                        rawResponse: tokenResponse.rawResponse,
                         statusMessage: "Bangumi 会话已自动刷新。",
                         publishAuthenticatedSession: false
                     )
@@ -416,6 +493,21 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
         }
     }
 
+    internal static func shouldAttemptAutomaticRefresh(
+        for profile: UserProfile,
+        isRefreshBlocked: Bool,
+        refreshWindow: TimeInterval,
+        now: Date
+    ) -> Bool {
+        guard (profile.bgmUserID ?? 0) > 0,
+              !isRefreshBlocked,
+              let refreshToken = profile.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !refreshToken.isEmpty else {
+            return false
+        }
+        return profile.expiresAt.timeIntervalSince(now) <= refreshWindow
+    }
+
     private func applyTokenResponse(
         _ tokenResponse: BangumiOAuthTokenResponse,
         redirectURI: String
@@ -436,12 +528,14 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
                 expiresAt: session.expiresAt,
                 in: database
             )
-            try await AniTVDatabase.setBangumiOAuthRedirectURI(session.redirectURI, in: database)
+            if let sessionRedirectURI = session.redirectURI {
+                try await AniTVDatabase.setBangumiOAuthRedirectURI(sessionRedirectURI, in: database)
+            }
             try await AniTVDatabase.setBangumiOAuthRefreshBlocked(false, in: database)
         }
         publish(
             session: session,
-            tokenResponse: tokenResponse,
+            rawResponse: tokenResponse.rawResponse,
             statusMessage: "Bangumi 登录成功。",
             publishAuthenticatedSession: true
         )
@@ -449,22 +543,22 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
 
     private func publish(
         session: BangumiAuthenticatedSession,
-        tokenResponse: BangumiOAuthTokenResponse,
+        rawResponse: String,
         statusMessage: String,
         publishAuthenticatedSession: Bool
     ) {
-        accessToken = tokenResponse.accessToken
-        refreshToken = tokenResponse.refreshToken
-        rawResponse = tokenResponse.rawResponse
+        accessToken = session.accessToken
+        refreshToken = session.refreshToken ?? ""
+        self.rawResponse = rawResponse
         self.statusMessage = statusMessage
 
         if publishAuthenticatedSession {
             authenticatedSession = session
         }
 
-        print("[BangumiOAuth] access_token: \(tokenResponse.accessToken)")
-        print("[BangumiOAuth] refresh_token: \(tokenResponse.refreshToken)")
-        print("[BangumiOAuth] raw_response: \(tokenResponse.rawResponse)")
+        print("[BangumiOAuth] access_token: \(session.accessToken)")
+        print("[BangumiOAuth] refresh_token: \(session.refreshToken ?? "<none>")")
+        print("[BangumiOAuth] raw_response: \(rawResponse)")
         print("[BangumiOAuth] user_id: \(session.bgmUserID), username: \(session.username), nickname: \(session.nickname)")
     }
 
@@ -501,7 +595,8 @@ final class BangumiOAuthManager: NSObject, ObservableObject {
             refreshToken: tokenResponse.refreshToken,
             tokenType: tokenResponse.tokenType,
             expiresAt: Date().addingTimeInterval(TimeInterval(tokenResponse.expiresIn)),
-            redirectURI: redirectURI
+            redirectURI: redirectURI,
+            supportsAutoRefresh: true
         )
     }
 }
@@ -512,10 +607,11 @@ struct BangumiAuthenticatedSession: Equatable {
     let nickname: String
     let avatar: String?
     let accessToken: String
-    let refreshToken: String
+    let refreshToken: String?
     let tokenType: String
     let expiresAt: Date
-    let redirectURI: String
+    let redirectURI: String?
+    let supportsAutoRefresh: Bool
 }
 
 private struct OAuthStatePayload: Codable {
@@ -539,14 +635,14 @@ private struct BangumiOAuthTokenResponse {
     let rawResponse: String
 }
 
-private struct BangumiCurrentUser: Decodable {
+struct BangumiCurrentUser: Decodable {
     let id: Int
     let username: String
     let nickname: String
     let avatar: BangumiCurrentUserAvatar?
 }
 
-private struct BangumiCurrentUserAvatar: Decodable {
+struct BangumiCurrentUserAvatar: Decodable {
     let large: String?
     let medium: String?
     let small: String?
@@ -704,6 +800,8 @@ private enum OAuthError: LocalizedError {
     case tokenExchangeFailed(statusCode: Int, response: String)
     case invalidUserResponse
     case userFetchFailed(statusCode: Int, response: String)
+    case missingAccessToken
+    case managerDeallocated
 
     var errorDescription: String? {
         switch self {
@@ -723,6 +821,10 @@ private enum OAuthError: LocalizedError {
             return "Bangumi 用户信息响应无效。"
         case .userFetchFailed(let statusCode, let response):
             return "Bangumi 用户信息获取失败（HTTP \(statusCode)）：\(response)"
+        case .missingAccessToken:
+            return "请输入有效的 Bangumi Access Token。"
+        case .managerDeallocated:
+            return "登录管理器已释放，请重试。"
         }
     }
 }

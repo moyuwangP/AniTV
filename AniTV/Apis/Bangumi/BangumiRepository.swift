@@ -118,8 +118,11 @@ struct BangumiRepository {
         ]
         
         return try await client.request(
+            BgmPagedResponse<BgmEpisodeInfo>.self,
+            method: "GET",
             url: BangumiAPI.pub.build("v0/episodes"),
-            queryItems: queryItems
+            queryItems: queryItems,
+            headers: await optionalAuthHeaders()
         )
     }
 
@@ -358,7 +361,10 @@ struct BangumiRepository {
     /// GET /v0/subjects/{subjectID}
     func getSubject(subjectID: Int) async throws -> SubjectDetailDTO {
         try await client.request(
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)")
+            SubjectDetailDTO.self,
+            method: "GET",
+            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)"),
+            headers: await optionalAuthHeaders()
         )
     }
 
@@ -530,7 +536,10 @@ struct BangumiRepository {
     /// GET /v0/subjects/{subjectID}/characters
     func getSubjectCharacters(subjectID: Int) async throws -> [BgmRelatedCharacterDTO] {
         try await client.request(
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/characters")
+            [BgmRelatedCharacterDTO].self,
+            method: "GET",
+            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/characters"),
+            headers: await optionalAuthHeaders()
         )
     }
 
@@ -538,7 +547,10 @@ struct BangumiRepository {
     /// GET /v0/subjects/{subjectID}/persons
     func getSubjectPersons(subjectID: Int) async throws -> [BgmRelatedPersonDTO] {
         try await client.request(
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/persons")
+            [BgmRelatedPersonDTO].self,
+            method: "GET",
+            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/persons"),
+            headers: await optionalAuthHeaders()
         )
     }
 
@@ -550,11 +562,14 @@ struct BangumiRepository {
         offset: Int = 0
     ) async throws -> BgmPagedResponse<BgmSubjectCommentDTO> {
         try await client.request(
+            BgmPagedResponse<BgmSubjectCommentDTO>.self,
+            method: "GET",
             url: BangumiAPI.priv.build("p1/subjects/\(subjectID)/comments"),
             queryItems: [
                 URLQueryItem(name: "limit", value: String(limit)),
                 URLQueryItem(name: "offset", value: String(offset))
-            ]
+            ],
+            headers: await optionalAuthHeaders()
         )
     }
 
@@ -808,6 +823,13 @@ struct BangumiRepository {
         \(subjectSelections)
         }
         """
+    }
+
+    internal func optionalAuthHeaders() async -> [String: String] {
+        guard let credentials = try? await currentBangumiCredentials() else {
+            return [:]
+        }
+        return authHeaders(accessToken: credentials.accessToken)
     }
 
     private func authHeaders(accessToken: String) -> [String: String] {

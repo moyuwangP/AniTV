@@ -21,6 +21,7 @@ final class BangumiLANOAuthServer: NSObject {
     private let queue = DispatchQueue(label: "xyz.moyuwang.AniTV.lan-oauth")
     private let onStatusChange: @Sendable (String) -> Void
     private let onAuthorizationCode: @Sendable (String, String) -> Void
+    private let onManualAccessToken: @Sendable (String) async -> Result<String, Error>
 
     private var listener: NWListener?
     private var pendingSessions: [String: PendingSession] = [:]
@@ -29,6 +30,9 @@ final class BangumiLANOAuthServer: NSObject {
 
     private static let pendingSessionTTL: TimeInterval = 15 * 60
     private static let maxPendingSessions = 20
+    private static let maxRequestBytes = 64 * 1024
+    private static let headerTerminator = Data("\r\n\r\n".utf8)
+    private static let bangumiTokenCreateURL = "https://next.bgm.tv/demo/access-token/create"
 
     private struct PendingSession {
         let sessionID: String
@@ -52,11 +56,15 @@ final class BangumiLANOAuthServer: NSObject {
     init(
         config: Config,
         onStatusChange: @escaping @Sendable (String) -> Void,
-        onAuthorizationCode: @escaping @Sendable (String, String) -> Void
+        onAuthorizationCode: @escaping @Sendable (String, String) -> Void,
+        onManualAccessToken: @escaping @Sendable (String) async -> Result<String, Error> = { _ in
+            .failure(NSError(domain: "BangumiLANOAuthServer", code: -1, userInfo: [NSLocalizedDescriptionKey: "未配置 Access Token 登录处理器。"]))
+        }
     ) {
         self.config = config
         self.onStatusChange = onStatusChange
         self.onAuthorizationCode = onAuthorizationCode
+        self.onManualAccessToken = onManualAccessToken
         super.init()
     }
 
@@ -123,23 +131,117 @@ final class BangumiLANOAuthServer: NSObject {
 
     private func handle(connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, _, _ in
+        receiveHTTPRequest(on: connection, buffer: Data())
+    }
+
+    private func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.maxRequestBytes) { [weak self] data, _, isComplete, error in
             guard let self else {
                 connection.cancel()
                 return
             }
 
-            let response = self.makeResponse(for: data)
-            connection.send(content: response, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
+            var accumulated = buffer
+            if let data, !data.isEmpty {
+                accumulated.append(data)
+            }
+
+            if accumulated.count > Self.maxRequestBytes {
+                self.sendAndClose(
+                    self.httpResponse(status: "413 Payload Too Large", body: "Payload Too Large"),
+                    on: connection
+                )
+                return
+            }
+
+            if error != nil || isComplete || Self.isCompleteHTTPRequest(accumulated) {
+                self.respond(to: accumulated.isEmpty ? nil : accumulated, on: connection)
+                return
+            }
+
+            self.receiveHTTPRequest(on: connection, buffer: accumulated)
         }
     }
 
-    private func makeResponse(for data: Data?) -> Data {
-        guard let data,
-              let request = String(data: data, encoding: .utf8),
-              let firstLine = request.split(separator: "\r\n").first else {
+    private func respond(to data: Data?, on connection: NWConnection) {
+        Task { [weak self] in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            let response = await self.makeResponse(for: data)
+            self.queue.async { [weak self] in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                self.sendAndClose(response, on: connection)
+            }
+        }
+    }
+
+    private func sendAndClose(_ response: Data, on connection: NWConnection) {
+        connection.send(content: response, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    internal static func isCompleteHTTPRequest(_ data: Data) -> Bool {
+        guard let headerRange = data.range(of: headerTerminator) else {
+            return false
+        }
+        let headerData = data[..<headerRange.lowerBound]
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return true
+        }
+        if let contentLength = parseContentLength(fromHeaderText: headerText) {
+            return data.count >= headerRange.upperBound + contentLength
+        }
+        return true
+    }
+
+    private static func parseContentLength(fromHeaderText headerText: String) -> Int? {
+        for line in headerText.split(separator: "\r\n").dropFirst() {
+            guard let colonIndex = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colonIndex].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "content-length" {
+                let rawValue = line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
+                if let value = Int(rawValue), value >= 0 {
+                    return value
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseContentType(fromHeaderText headerText: String) -> String? {
+        for line in headerText.split(separator: "\r\n").dropFirst() {
+            guard let colonIndex = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colonIndex].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "content-type" {
+                return line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    internal func makeResponse(for data: Data?) async -> Data {
+        guard let data else {
+            return httpResponse(status: "400 Bad Request", body: "Bad Request")
+        }
+
+        let headerData: Data
+        let rawBodyData: Data
+        if let headerRange = data.range(of: Self.headerTerminator) {
+            headerData = data[..<headerRange.lowerBound]
+            rawBodyData = data[headerRange.upperBound...]
+        } else {
+            headerData = data
+            rawBodyData = Data()
+        }
+
+        guard let headerText = String(data: headerData, encoding: .utf8),
+              let firstLine = headerText.split(separator: "\r\n").first else {
             return httpResponse(status: "400 Bad Request", body: "Bad Request")
         }
 
@@ -155,11 +257,22 @@ final class BangumiLANOAuthServer: NSObject {
             return httpResponse(status: "400 Bad Request", body: "Bad Request")
         }
 
+        let contentLength = Self.parseContentLength(fromHeaderText: headerText)
+        let bodyData: Data
+        if let contentLength, rawBodyData.count > contentLength {
+            bodyData = Data(rawBodyData.prefix(contentLength))
+        } else {
+            bodyData = Data(rawBodyData)
+        }
+        let contentType = Self.parseContentType(fromHeaderText: headerText)
+
         switch (method, components.path) {
         case ("OPTIONS", _):
             return optionsResponse()
         case ("GET", "/oauth/bangumi/start"):
             return handleStart()
+        case ("POST", "/oauth/bangumi/token"):
+            return await handleManualAccessTokenSubmission(bodyData: bodyData, contentType: contentType)
         case ("GET", "/oauth/bangumi/code"):
             return handleCodeRelay(components: components)
         case ("GET", "/oauth/bangumi"):
@@ -173,8 +286,8 @@ final class BangumiLANOAuthServer: NSObject {
                 body: """
                 <html><body style="font-family:-apple-system;padding:24px;background:#111;color:#fff;">
                 <h1>AniTV 局域网登录服务</h1>
-                <p>Bangumi 回调地址：\(config.redirectURI)</p>
-                <p>电视本地入口：\(config.localEndpoint)/oauth/bangumi/start</p>
+                <p>Bangumi 回调地址：\(Self.htmlEscape(config.redirectURI))</p>
+                <p>电视本地入口：\(Self.htmlEscape(config.localEndpoint))/oauth/bangumi/start</p>
                 </body></html>
                 """
             )
@@ -197,81 +310,224 @@ final class BangumiLANOAuthServer: NSObject {
     }
 
     private func handleStart() -> Data {
-        guard !config.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !config.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return htmlResponse(
-                status: "500 Internal Server Error",
-                body: "<html><body style=\"font-family:-apple-system;padding:24px;background:#111;color:#fff;\"><h1>Bangumi 配置缺失</h1><p>当前应用未配置 Bangumi OAuth client_id 或 client_secret。</p></body></html>"
-            )
+        var oauthSectionHTML = """
+        <p class="hint">当前未配置 OAuth 凭据，请使用下方 Access Token 登录。</p>
+        """
+
+        if !config.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !config.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !config.redirectURI.isEmpty {
+            let sessionID = UUID().uuidString
+            let nonce = UUID().uuidString
+
+            if let state = BangumiOAuthManager.makeLANState(
+                tvEndpoint: config.localEndpoint,
+                sessionID: sessionID,
+                nonce: nonce
+            ),
+               let authorizationURL = BangumiOAuthManager.makeAuthorizationURL(
+                clientID: config.clientID,
+                redirectURI: config.redirectURI,
+                state: state
+               ) {
+                let now = Date()
+                pruneExpiredPendingSessions(now: now)
+                pendingSessions[state] = PendingSession(
+                    sessionID: sessionID,
+                    nonce: nonce,
+                    state: state,
+                    createdAt: now
+                )
+
+                let escapedAuthURL = Self.htmlEscape(authorizationURL.absoluteString)
+                oauthSectionHTML = """
+                <p>点击下面的按钮后，会跳转到 Bangumi 官方授权页；如果授权后电视没有响应，请扫码重试或使用Apple设备登录按钮登录。</p>
+                <p>建议使用原生相机App扫码打开或在默认浏览器中打开</p>
+                <a class="button" href="\(escapedAuthURL)">继续前往 Bangumi 登录</a>
+                """
+            }
         }
 
-        let sessionID = UUID().uuidString
-        let nonce = UUID().uuidString
-
-        guard let state = BangumiOAuthManager.makeLANState(
-            tvEndpoint: config.localEndpoint,
-            sessionID: sessionID,
-            nonce: nonce
-        ) else {
-            return htmlResponse(
-                status: "500 Internal Server Error",
-                body: "<html><body>Failed to encode AniTV LAN OAuth state.</body></html>"
-            )
-        }
-
-        let now = Date()
-        pruneExpiredPendingSessions(now: now)
-        pendingSessions[state] = PendingSession(
-            sessionID: sessionID,
-            nonce: nonce,
-            state: state,
-            createdAt: now
-        )
-
-        guard !config.redirectURI.isEmpty else {
-            return htmlResponse(
-                status: "500 Internal Server Error",
-                body: "<html><body>电视当前未生成可用的 Bangumi 回调地址。</body></html>"
-            )
-        }
-
-        guard let authorizationURL = BangumiOAuthManager.makeAuthorizationURL(
-            clientID: config.clientID,
-            redirectURI: config.redirectURI,
-            state: state
-        ) else {
-            return htmlResponse(
-                status: "500 Internal Server Error",
-                body: "<html><body>Failed to build Bangumi authorization URL.</body></html>"
-            )
-        }
-
-        let escapedAuthURL = authorizationURL.absoluteString.replacingOccurrences(of: "&", with: "&amp;")
+        let escapedTokenCreateURL = Self.htmlEscape(Self.bangumiTokenCreateURL)
 
         return htmlResponse(
             status: "200 OK",
             body: """
             <html>
             <head>
+            <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <style>
-            body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 24px; background: #111827; color: #f9fafb; }
+            * { box-sizing: border-box; }
+            body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 24px; background: #111827; color: #f9fafb; margin: 0; }
             .card { max-width: 560px; margin: 0 auto; background: #1f2937; border-radius: 20px; padding: 28px; }
-            a.button { display: inline-block; margin-top: 20px; padding: 14px 18px; border-radius: 12px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; }
+            h1 { margin-top: 0; font-size: 24px; }
+            h2 { margin: 0 0 10px; font-size: 18px; }
+            p { color: #d1d5db; line-height: 1.5; }
+            .hint { color: #fbbf24; }
+            .divider { height: 1px; background: rgba(255, 255, 255, 0.12); margin: 26px 0; }
+            a.button, button.button { display: inline-block; margin-top: 14px; padding: 14px 18px; border-radius: 12px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; border: none; font-size: 16px; cursor: pointer; }
+            a.button.secondary { background: #374151; }
+            button.button.submit { width: 100%; margin-top: 14px; }
+            button.button:disabled { opacity: 0.6; cursor: default; }
+            .token-form { margin-top: 18px; }
+            .token-form label { display: block; font-size: 14px; font-weight: 600; color: #e5e7eb; margin-bottom: 8px; }
+            .token-form input[type="text"] { width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #4b5563; background: #111827; color: #f9fafb; font-size: 16px; }
+            .token-form input[type="text"]:focus { outline: none; border-color: #60a5fa; }
             code { color: #93c5fd; word-break: break-all; }
             </style>
             </head>
             <body>
             <div class="card">
             <h1>连接 Bangumi 到 AniTV</h1>
-            <p>点击下面的按钮后，会跳转到 Bangumi 官方授权页；如果授权后电视没有响应，请扫码重试或使用Apple设备登录按钮登录。</p>
-            <p>建议使用原生相机App扫码打开或在默认浏览器中打开</p>
-            <a class="button" href="\(escapedAuthURL)">继续前往 Bangumi 登录</a>
+            \(oauthSectionHTML)
+            <div class="divider"></div>
+            <h2>使用 Access Token 登录</h2>
+            <p>如果 OAuth 授权遇到问题，也可以前往 Bangumi 生成个人 Access Token 并粘贴到下方提交。</p>
+            <a class="button secondary" href="\(escapedTokenCreateURL)" target="_blank" rel="noopener noreferrer">前往获取 Access Token</a>
+            <form class="token-form" method="POST" action="/oauth/bangumi/token" onsubmit="var btn=this.querySelector('button[type=submit]');if(btn){btn.disabled=true;btn.textContent='正在验证...';}">
+            <label for="access_token">Access Token</label>
+            <input id="access_token" name="access_token" type="text" placeholder="粘贴 Bangumi Access Token" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+            <button type="submit" class="button submit">提交 Access Token</button>
+            </form>
             </div>
             </body>
             </html>
             """
         )
+    }
+
+    private func handleManualAccessTokenSubmission(bodyData: Data, contentType: String?) async -> Data {
+        guard let rawBody = String(data: bodyData, encoding: .utf8),
+              let extractedToken = Self.extractAccessToken(fromFormBody: rawBody, contentType: contentType) else {
+            return htmlResponse(
+                status: "400 Bad Request",
+                body: Self.renderResultPage(
+                    title: "Access Token 无效",
+                    message: "请输入有效的 Bangumi Access Token。",
+                    showRetryLink: true
+                )
+            )
+        }
+
+        let normalizedToken = Self.normalizeAccessToken(extractedToken)
+        guard !normalizedToken.isEmpty else {
+            return htmlResponse(
+                status: "400 Bad Request",
+                body: Self.renderResultPage(
+                    title: "Access Token 无效",
+                    message: "请输入有效的 Bangumi Access Token。",
+                    showRetryLink: true
+                )
+            )
+        }
+
+        let result = await onManualAccessToken(normalizedToken)
+        switch result {
+        case .success(let displayName):
+            let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = trimmedName.isEmpty
+                ? "已连接 Bangumi 账号。现在可以回到 AniTV 继续。"
+                : "已连接 Bangumi 账号：\(trimmedName)。现在可以回到 AniTV 继续。"
+            return htmlResponse(
+                status: "200 OK",
+                body: Self.renderResultPage(
+                    title: "Access Token 登录成功",
+                    message: message,
+                    showRetryLink: false
+                )
+            )
+        case .failure(let error):
+            return htmlResponse(
+                status: "400 Bad Request",
+                body: Self.renderResultPage(
+                    title: "Access Token 登录失败",
+                    message: error.localizedDescription,
+                    showRetryLink: true
+                )
+            )
+        }
+    }
+
+    internal static func extractAccessToken(fromFormBody body: String, contentType: String? = nil) -> String? {
+        if let contentType,
+           contentType.lowercased().contains("application/json"),
+           let data = body.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let token = json["access_token"] as? String {
+            return token
+        }
+
+        for pair in body.split(separator: "&", omittingEmptySubsequences: true) {
+            let keyPart: Substring
+            let valuePart: Substring
+            if let equalIndex = pair.firstIndex(of: "=") {
+                keyPart = pair[..<equalIndex]
+                valuePart = pair[pair.index(after: equalIndex)...]
+            } else {
+                keyPart = pair
+                valuePart = ""
+            }
+
+            let decodedKey = decodeFormURIComponent(String(keyPart))
+            if decodedKey == "access_token" {
+                return decodeFormURIComponent(String(valuePart))
+            }
+        }
+        return nil
+    }
+
+    private static func decodeFormURIComponent(_ value: String) -> String {
+        let withSpaces = value.replacingOccurrences(of: "+", with: " ")
+        return withSpaces.removingPercentEncoding ?? withSpaces
+    }
+
+    internal static func normalizeAccessToken(_ rawValue: String) -> String {
+        var trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("bearer ") {
+            trimmed = String(trimmed.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    internal static func htmlEscape(_ string: String) -> String {
+        string
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func renderResultPage(title: String, message: String, showRetryLink: Bool) -> String {
+        let escapedTitle = htmlEscape(title)
+        let escapedMessage = htmlEscape(message)
+        let retryLinkHTML = showRetryLink
+            ? "<a class=\"button\" href=\"/oauth/bangumi/start\">返回重试</a>"
+            : ""
+
+        return """
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 24px; background: #111827; color: #f9fafb; margin: 0; }
+        .card { max-width: 560px; margin: 0 auto; background: #1f2937; border-radius: 20px; padding: 28px; }
+        h1 { margin-top: 0; font-size: 24px; }
+        p { color: #d1d5db; line-height: 1.5; word-break: break-word; }
+        a.button { display: inline-block; margin-top: 16px; padding: 14px 18px; border-radius: 12px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; }
+        </style>
+        </head>
+        <body>
+        <div class="card">
+        <h1>\(escapedTitle)</h1>
+        <p>\(escapedMessage)</p>
+        \(retryLinkHTML)
+        </div>
+        </body>
+        </html>
+        """
     }
 
     private func handleLocalCallbackFallback(components: URLComponents) -> Data {
@@ -392,7 +648,7 @@ final class BangumiLANOAuthServer: NSObject {
             status: "204 No Content",
             headers: [
                 "Access-Control-Allow-Origin: *",
-                "Access-Control-Allow-Methods: GET, OPTIONS",
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS",
                 "Access-Control-Allow-Headers: Content-Type",
                 "Content-Length: 0"
             ],

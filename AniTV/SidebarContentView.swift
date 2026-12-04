@@ -19,9 +19,10 @@ enum NavigationCategory: String, Hashable {
 
 struct SidebarContentView: View {
     @Environment(\.resetFocus) private var resetFocus
+    @EnvironmentObject private var bangumiOAuthManager: BangumiOAuthManager
     @StateObject private var router = AppRouter()
     @ObservedObject private var deepLinkCoordinator = DeepLinkCoordinator.shared
-    @State private var showingProfileSelection = false
+    @State private var showingLoginSheet = false
     @State private var currentProfile: UserProfile?
     @State private var homeContinueWatchingRefreshToken = 0
     @Dependency(\.defaultDatabase) private var database
@@ -29,6 +30,14 @@ struct SidebarContentView: View {
     @FocusState private var isSidebarFocused: Bool
     @FocusState private var isProfileButtonFocused: Bool
     @Namespace private var sidebarFocusScope
+
+    private var isLoggedIn: Bool {
+        currentProfile?.isAuthenticated == true
+    }
+
+    private var profileActionSubtitle: String {
+        isLoggedIn ? "已登录" : "登录"
+    }
 
     private var currentUserName: String {
         currentProfile?.effectiveNickname ?? "Guest"
@@ -43,49 +52,6 @@ struct SidebarContentView: View {
         NavigationStack(path: $router.path) {
             NavigationSplitView(columnVisibility: sidebarColumnVisibility) {
                 List(selection: selectedCategory) {
-                    Section {
-                        Button {
-                            showingProfileSelection = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                SidebarUserAvatarView(url: currentUserAvatarURL)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    ZStack(alignment: .leading) {
-                                        Text(currentUserName)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white.opacity(0.9))
-                                            .opacity(isProfileButtonFocused ? 0 : 1)
-
-                                        Text(currentUserName)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .opacity(isProfileButtonFocused ? 1 : 0)
-                                    }
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    if isProfileButtonFocused {
-                                        Text("切换账户")
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.72))
-                                            .transition(
-                                                .opacity.combined(with: .move(edge: .top))
-                                            )
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 60)
-                            .padding(.vertical, 6)
-                            .animation(.easeInOut(duration: 0.22), value: isProfileButtonFocused)
-                        }
-                        .buttonStyle(.plain)
-                        .focused($isProfileButtonFocused)
-                    }
-
                     Section {
                         NavigationLink(value: NavigationCategory.search) {
                             Label("搜索", systemImage: "magnifyingglass")
@@ -123,8 +89,52 @@ struct SidebarContentView: View {
                         .prefersDefaultFocus(shouldPreferSidebarFocus && router.selectedCategory == .settings, in: sidebarFocusScope)
                         .focused($focusedCategory, equals: .settings)
                     } header: {
-                        Spacer()
-                            .frame(height: 8)
+                        Button {
+                            if !isLoggedIn {
+                                showingLoginSheet = true
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                SidebarUserAvatarView(url: currentUserAvatarURL)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ZStack(alignment: .leading) {
+                                        Text(currentUserName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .opacity(isProfileButtonFocused ? 0 : 1)
+
+                                        Text(currentUserName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .opacity(isProfileButtonFocused ? 1 : 0)
+                                    }
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    if isProfileButtonFocused {
+                                        Text(profileActionSubtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.72))
+                                            .transition(
+                                                .opacity.combined(with: .move(edge: .top))
+                                            )
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 60)
+                            .padding(.vertical, 6)
+                            .animation(.easeInOut(duration: 0.22), value: isProfileButtonFocused)
+                        }
+                        .buttonStyle(CleanButtonStyle())
+                        .focused($isProfileButtonFocused)
+                        .accessibilityIdentifier("sidebar_profile_button")
+                        .textCase(nil)
+                        .offset(x: -15, y: -29)
+                        .padding(.bottom, 8)
                     }
                 }
                 .sidebarRowSpacing(12)
@@ -178,8 +188,35 @@ struct SidebarContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingProfileSelection) {
-            ProfileSwitcherView(currentUser: currentUserName)
+        .fullScreenCover(isPresented: $showingLoginSheet) {
+            OOBEProfileSetupView(
+                isAuthenticating: bangumiOAuthManager.isAuthenticating,
+                statusMessage: bangumiOAuthManager.statusMessage,
+                lanEntryURL: bangumiOAuthManager.lanEntryURL,
+                lanServiceStatus: bangumiOAuthManager.lanServiceStatus,
+                createGuestAction: {
+                    Task {
+                        if currentProfile == nil {
+                            _ = try? await AniTVDatabase.insertGuestUserProfile(in: database)
+                        }
+                        await loadCurrentProfile()
+                        showingLoginSheet = false
+                    }
+                },
+                connectBangumiAction: {
+                    bangumiOAuthManager.startLogin(
+                        clientID: BangumiOAuthManager.sharedClientID,
+                        clientSecret: BangumiOAuthManager.sharedClientSecret,
+                        redirectURI: BangumiOAuthManager.defaultRedirectURI
+                    )
+                },
+                onAppearAction: {
+                    bangumiOAuthManager.ensureLANServerRunning()
+                },
+                onDismiss: {
+                    showingLoginSheet = false
+                }
+            )
         }
         .onAppear {
             router.selectedCategory = .home
@@ -199,6 +236,26 @@ struct SidebarContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .userProfileDidChange)) { _ in
             Task {
                 await loadCurrentProfile()
+                if currentProfile?.isAuthenticated == true, showingLoginSheet {
+                    showingLoginSheet = false
+                }
+            }
+        }
+        .onChange(of: bangumiOAuthManager.authenticatedSession) { _, session in
+            if session != nil {
+                Task {
+                    await loadCurrentProfile()
+                    if currentProfile?.isAuthenticated == true {
+                        showingLoginSheet = false
+                    }
+                }
+            }
+        }
+        .onChange(of: showingLoginSheet) { _, isShowing in
+            if !isShowing {
+                Task {
+                    await loadCurrentProfile()
+                }
             }
         }
         .onChange(of: router.selectedCategory) { _, newValue in
@@ -559,6 +616,7 @@ struct ProfileSwitcherView: View {
 
 #Preview {
     SidebarContentView()
+        .environmentObject(BangumiOAuthManager(autoStartLANServer: false))
 }
 
 private extension View {

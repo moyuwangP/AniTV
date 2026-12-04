@@ -365,7 +365,142 @@ final class AniTVUITests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSidebarProfileButtonOpensLoginWhenLoggedOut() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // Pass OOBE if simulator has no profile yet
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.buttons["settings_subpage_个人资料"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists || app.buttons["设置"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        // Wait until Home or Sidebar is ready
+        let readyDeadline = Date().addingTimeInterval(40)
+        while Date() < readyDeadline {
+            if app.buttons["首页"].exists || app.staticTexts["继续观看"].exists || app.buttons["设置"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        revealSidebar(in: app)
+
+        let profileTarget = findSidebarProfileTarget(in: app)
+        XCTAssertTrue(profileTarget.waitForExistence(timeout: 5), "Expected sidebar_profile_button to exist")
+
+        focusElement(profileTarget, direction: .up, maxSteps: 10)
+        XCTAssertTrue(isFocused(profileTarget), "Expected sidebar_profile_button to receive focus")
+        usleep(300_000)
+
+        // If simulator currently has an authenticated user, log out first via Settings -> 个人资料
+        if app.staticTexts["已登录"].exists {
+            let settingsSidebarBtn = app.buttons["设置"]
+            XCTAssertTrue(settingsSidebarBtn.waitForExistence(timeout: 5))
+            focusElement(settingsSidebarBtn, direction: .down, maxSteps: 10)
+            remote.press(.select)
+            usleep(300_000)
+            remote.press(.right)
+            usleep(300_000)
+
+            let profileSubpageBtn = app.buttons["settings_subpage_个人资料"]
+            XCTAssertTrue(profileSubpageBtn.waitForExistence(timeout: 5))
+            focusElement(profileSubpageBtn, direction: .up, maxSteps: 8)
+            remote.press(.select)
+            usleep(250_000)
+
+            let logoutBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS '退出登录'")).firstMatch
+            XCTAssertTrue(logoutBtn.waitForExistence(timeout: 5))
+            focusElement(logoutBtn, direction: .down, maxSteps: 8)
+            remote.press(.select)
+            selectDialogButton(titled: "退出登录", in: app)
+            usleep(500_000)
+
+            revealSidebar(in: app)
+            let refreshedProfileTarget = findSidebarProfileTarget(in: app)
+            focusElement(refreshedProfileTarget, direction: .up, maxSteps: 10)
+            XCTAssertTrue(isFocused(refreshedProfileTarget), "Expected sidebar_profile_button to receive focus after logout")
+            usleep(300_000)
+        }
+
+        XCTAssertTrue(app.staticTexts["登录"].waitForExistence(timeout: 3), "Expected focused sidebar profile button to show '登录' when logged out")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_sidebar_profile_focused.png")
+        )
+
+        remote.press(.select)
+
+        XCTAssertTrue(
+            app.staticTexts["连接至 Bangumi"].waitForExistence(timeout: 5),
+            "Expected pressing Select on focused sidebar profile button to open OOBEProfileSetupView"
+        )
+        XCTAssertTrue(app.buttons["用 Apple 设备登录"].exists)
+        XCTAssertTrue(app.buttons["作为游客继续"].exists)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_sidebar_login_opened.png")
+        )
+
+        remote.press(.menu)
+        let dismissDeadline = Date().addingTimeInterval(3)
+        while Date() < dismissDeadline && app.staticTexts["连接至 Bangumi"].exists {
+            usleep(150_000)
+        }
+        XCTAssertFalse(app.staticTexts["连接至 Bangumi"].exists, "Expected login sheet to dismiss on Menu press")
+    }
+
     // MARK: - Navigation Helpers
+
+    @MainActor
+    private func findSidebarProfileTarget(in app: XCUIApplication) -> XCUIElement {
+        let button = app.buttons["sidebar_profile_button"].firstMatch
+        if button.exists {
+            return button
+        }
+        let cell = app.cells.containing(.any, identifier: "sidebar_profile_button").firstMatch
+        if cell.exists {
+            return cell
+        }
+        return app.descendants(matching: .any)["sidebar_profile_button"].firstMatch
+    }
+
+    @MainActor
+    private func revealSidebar(in app: XCUIApplication) {
+        if app.buttons["设置"].exists && app.buttons["设置"].isHittable {
+            return
+        }
+        let homePill = app.buttons["首页"].firstMatch
+        if homePill.exists && homePill.isHittable {
+            focusElement(homePill, direction: .up, maxSteps: 5)
+            if isFocused(homePill) {
+                remote.press(.select)
+                usleep(400_000)
+            }
+        }
+        if !app.buttons["设置"].exists || !app.buttons["设置"].isHittable {
+            for _ in 0..<4 {
+                remote.press(.left)
+                usleep(350_000)
+                if app.buttons["设置"].exists && app.buttons["设置"].isHittable {
+                    break
+                }
+            }
+        }
+        if !app.buttons["设置"].exists || !app.buttons["设置"].isHittable {
+            remote.press(.menu)
+            usleep(400_000)
+        }
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 8), "Expected Sidebar 设置 item to be visible")
+    }
 
     @MainActor
     private func launchAppAndReachSettings() -> XCUIApplication {

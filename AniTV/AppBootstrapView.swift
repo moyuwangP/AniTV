@@ -110,11 +110,15 @@ final class AppBootstrapModel: ObservableObject {
                 expiresAt: session.expiresAt,
                 in: database
             )
-            try await AniTVDatabase.setBangumiOAuthRedirectURI(session.redirectURI, in: database)
-            try await AniTVDatabase.setBangumiOAuthRefreshBlocked(false, in: database)
+            if let redirectURI = session.redirectURI, !redirectURI.isEmpty {
+                try await AniTVDatabase.setBangumiOAuthRedirectURI(redirectURI, in: database)
+            }
+            try await AniTVDatabase.setBangumiOAuthRefreshBlocked(!session.supportsAutoRefresh, in: database)
             if phase == .ready {
                 startBangumiDataRefreshLoopIfNeeded()
-                await triggerBangumiTokenRefreshIfNeeded()
+                if session.supportsAutoRefresh {
+                    await triggerBangumiTokenRefreshIfNeeded()
+                }
                 await triggerBangumiDataRefreshIfNeeded()
                 await triggerMediaSourceRefreshIfNeeded()
             } else {
