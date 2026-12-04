@@ -536,7 +536,10 @@ struct BangumiRepository {
     /// GET /v0/subjects/{subjectID}/subjects
     func getRelatedSubjects(subjectID: Int) async throws -> [BgmRelatedSubjectDTO] {
         try await client.request(
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/subjects")
+            [BgmRelatedSubjectDTO].self,
+            method: "GET",
+            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/subjects"),
+            headers: await optionalAuthHeaders()
         )
     }
 
