@@ -168,7 +168,7 @@ final class DanDanPlayAPI {
         request.httpMethod = method
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("AniTV/0.3.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("AniTV/0.3.2", forHTTPHeaderField: "User-Agent")
         if body != nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
