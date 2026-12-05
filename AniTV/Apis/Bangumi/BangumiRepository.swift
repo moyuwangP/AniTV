@@ -579,8 +579,7 @@ struct BangumiRepository {
             queryItems: [
                 URLQueryItem(name: "limit", value: String(limit)),
                 URLQueryItem(name: "offset", value: String(offset))
-            ],
-            headers: await optionalAuthHeaders()
+            ]
         )
     }
 

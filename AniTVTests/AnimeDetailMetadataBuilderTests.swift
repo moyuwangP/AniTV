@@ -268,4 +268,53 @@ final class AnimeDetailMetadataBuilderTests: XCTestCase {
         XCTAssertEqual(tagGroups.first(where: { $0.id == "setting" })?.value, "超能力")
         XCTAssertEqual(tagGroups.first(where: { $0.id == "other" })?.value, "禁书目录、轻小说改、炮姐、当妈、魔禁2")
     }
+
+    func testBuildCommentsShelfLayoutAndFormatting() throws {
+        let json = """
+        [
+          {"id": 1, "rate": 8, "comment": "one", "updatedAt": 1764676680, "type": 2, "user": {"id": 10, "username": "u1", "nickname": "U1"}},
+          {"id": 2, "rate": 9, "comment": "two", "updatedAt": 1764675300, "type": 2, "user": {"id": 11, "username": "u2", "nickname": "U2"}},
+          {"id": 3, "rate": 7, "comment": "three", "updatedAt": 1764670000, "type": 3, "user": {"id": 12, "username": "u3", "nickname": "U3"}},
+          {"id": 4, "rate": 6, "comment": "four", "updatedAt": 1764660000, "type": 2, "user": {"id": 13, "username": "u4", "nickname": "U4"}}
+        ]
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode([BgmSubjectCommentDTO].self, from: json)
+
+        let fewLayout = AnimeDetailMetadataBuilder.buildCommentsShelfLayout(
+            comments: Array(decoded.prefix(3)),
+            totalCount: 3,
+            availableWidth: 1760,
+            cardHeight: 230,
+            spacing: 44
+        )
+        XCTAssertEqual(fewLayout.displayedComments.count, 3)
+        XCTAssertFalse(fewLayout.showsAllCommentsCard)
+
+        let fullLayout = AnimeDetailMetadataBuilder.buildCommentsShelfLayout(
+            comments: decoded,
+            totalCount: 1125,
+            availableWidth: 1760,
+            cardHeight: 230,
+            spacing: 44
+        )
+        XCTAssertEqual(fullLayout.displayedComments.map(\.id), [1, 2, 3])
+        XCTAssertTrue(fullLayout.showsAllCommentsCard)
+        XCTAssertEqual(fullLayout.allCommentsCardWidth, 230)
+        XCTAssertEqual(fullLayout.commentCardWidth, 466)
+        XCTAssertEqual(
+            fullLayout.commentCardWidth * 3 + fullLayout.allCommentsCardWidth + 44 * 3,
+            1760,
+            accuracy: 0.01
+        )
+
+        let utc8 = TimeZone(secondsFromGMT: 8 * 3600)!
+        XCTAssertEqual(
+            AnimeDetailMetadataBuilder.formatCommentDateTime(1764676680, timeZone: utc8),
+            "2025-12-02 19:58"
+        )
+        XCTAssertEqual(
+            AnimeDetailMetadataBuilder.formatCommentDate(1764676680, timeZone: utc8),
+            "2025-12-02"
+        )
+    }
 }

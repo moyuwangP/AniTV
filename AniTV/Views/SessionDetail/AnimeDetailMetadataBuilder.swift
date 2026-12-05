@@ -20,6 +20,13 @@ nonisolated struct DetailTagGroupItem: Equatable, Identifiable, Sendable {
     let value: String
 }
 
+nonisolated struct DetailCommentsShelfLayout: Sendable {
+    let displayedComments: [BgmSubjectCommentDTO]
+    let showsAllCommentsCard: Bool
+    let commentCardWidth: CGFloat
+    let allCommentsCardWidth: CGFloat
+}
+
 nonisolated enum AnimeDetailMetadataBuilder {
     private static let regionTags: Set<String> = Set(
         SearchTagGroup.region.tags + ["中国香港", "中国台湾"]
@@ -285,6 +292,55 @@ nonisolated enum AnimeDetailMetadataBuilder {
         let animeItems = uniqueItems.filter { $0.type == 2 }
         let otherItems = uniqueItems.filter { $0.type != 2 }
         return animeItems + otherItems
+    }
+
+    /// 计算「番剧吐槽」固定 4 卡槽位布局（最多 3 条吐槽 + 1 张方形“所有评论”卡）
+    static func buildCommentsShelfLayout(
+        comments: [BgmSubjectCommentDTO],
+        totalCount: Int,
+        availableWidth: CGFloat,
+        cardHeight: CGFloat = 230,
+        spacing: CGFloat = 44
+    ) -> DetailCommentsShelfLayout {
+        let displayed = Array(comments.prefix(3))
+        let showsAll = totalCount >= 4 || comments.count >= 4
+        let allWidth = cardHeight
+        let resolvedWidth = max(960, availableWidth)
+        let cardWidth = floor((resolvedWidth - allWidth - spacing * 3) / 3)
+        return DetailCommentsShelfLayout(
+            displayedComments: displayed,
+            showsAllCommentsCard: showsAll,
+            commentCardWidth: cardWidth,
+            allCommentsCardWidth: allWidth
+        )
+    }
+
+    static func formatCommentDate(_ timestamp: Int, timeZone: TimeZone = .current) -> String {
+        guard timestamp > 0 else { return "" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else {
+            return ""
+        }
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    static func formatCommentDateTime(_ timestamp: Int, timeZone: TimeZone = .current) -> String {
+        guard timestamp > 0 else { return "" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        guard let year = parts.year,
+              let month = parts.month,
+              let day = parts.day,
+              let hour = parts.hour,
+              let minute = parts.minute else {
+            return ""
+        }
+        return String(format: "%04d-%02d-%02d %02d:%02d", year, month, day, hour, minute)
     }
 
     // MARK: - Private Helpers

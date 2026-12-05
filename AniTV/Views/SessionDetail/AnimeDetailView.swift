@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 import Kingfisher
 import SQLiteData
 
@@ -39,8 +40,11 @@ struct AnimeDetailView: View {
     @State private var persons: [BgmRelatedPersonDTO] = []
     @State private var comments: [BgmSubjectCommentDTO] = []
     @State private var commentsTotal: Int = 0
+    @State private var commentsNextOffset: Int = 0
+    @State private var hasMoreComments: Bool = false
     @State private var isLoadingMoreComments = false
     @State private var selectedCommentForSheet: BgmSubjectCommentDTO?
+    @State private var showingAllCommentsSheet = false
 
     @FocusState private var focusedField: HeroFocusField?
     @FocusState private var focusedEpisodeID: Int?
@@ -49,7 +53,8 @@ struct AnimeDetailView: View {
     @FocusState private var focusedStaffKey: String?
     @FocusState private var focusedCommentID: CommentShelfItemID?
     @FocusState private var isFooterFocused: Bool
-    @Namespace private var focusNamespace
+    @Namespace private var heroFocusNamespace
+    @Namespace private var detailFocusNamespace
 
     @State private var scrolledEpisodeID: Int?
     @State private var manualLeadingEpisodeID: Int?
@@ -67,11 +72,50 @@ struct AnimeDetailView: View {
     @State private var manualLeadingStaffKey: String?
     @State private var isStaffTitleLifted: Bool = false
 
-    @State private var scrolledCommentID: CommentShelfItemID?
-    @State private var manualLeadingCommentID: CommentShelfItemID?
     @State private var isCommentsTitleLifted: Bool = false
 
-    @State private var scrollOffset: CGFloat = 0
+    @State private var stage: DetailStage = .hero
+    @State private var verticalScrollPosition = ScrollPosition(edge: .top)
+    @State private var stageFocusTask: Task<Void, Never>?
+    @State private var hasAppearedOnce = false
+    @State private var didPerformInitialEpisodeScroll = false
+    @State private var hasScrolledBelowEpisodes = false
+    @State private var lastHeroFocusField: HeroFocusField = .playButton
+    @State private var lastFocusedEpisodeID: Int?
+    @State private var lastDetailFocusTarget: DetailFocusTarget?
+
+    // 预计算缓存（避免焦点移动或动画期间在 body 重复解析与分配）
+    @State private var cachedInfoItems: [DetailInfoRowItem] = []
+    @State private var cachedTagGroups: [DetailTagGroupItem] = []
+    @State private var cachedHeroCategoryLine: String = ""
+    @State private var cachedHasNewEpisodeBadge: Bool = false
+    @State private var cachedEpisodeIDs: [Int] = []
+    @State private var cachedEpisodeTexts: [Int: EpisodeDisplayText] = [:]
+    @State private var cachedWatchedEpisodeIDs: Set<Int> = []
+    @State private var cachedHasWatchedRecord: Bool = false
+    @State private var cachedAllEpisodesWatched: Bool = false
+    @State private var cachedFirstUnwatchedEpisode: BgmEpisodeInfo? = nil
+    @State private var cachedRelatedSubjectIDs: [Int] = []
+    @State private var cachedDisplayedCharacters: [BgmRelatedCharacterDTO] = []
+    @State private var cachedDisplayedCharacterIDs: [Int] = []
+    @State private var cachedDedupedPersons: [BgmRelatedPersonDTO] = []
+    @State private var cachedDisplayedPersons: [BgmRelatedPersonDTO] = []
+    @State private var cachedDisplayedPersonKeys: [String] = []
+
+    private struct EpisodeDisplayText: Equatable {
+        let titleLine: String
+        let synopsis: String
+        let airdate: String
+    }
+
+    private var stageTransitionAnimation: Animation {
+        .spring(response: 0.46, dampingFraction: 0.90)
+    }
+
+    private enum DetailStage: Equatable {
+        case hero
+        case detail
+    }
 
     private enum HeroFocusField: Hashable {
         case playButton
@@ -81,7 +125,16 @@ struct AnimeDetailView: View {
 
     private enum CommentShelfItemID: Hashable {
         case comment(Int)
-        case loadMore
+        case allComments
+    }
+
+    private enum DetailFocusTarget: Equatable {
+        case episode(Int)
+        case relatedSubject(Int)
+        case character(Int)
+        case staff(String)
+        case comment(CommentShelfItemID)
+        case footer
     }
 
     private enum DetailShelfKind {
@@ -109,123 +162,102 @@ struct AnimeDetailView: View {
     }
 
     var body: some View {
-        let blurProgress = min(max(scrollOffset / 260, 0), 1)
-        let episodeHeaderOpacity = min(max((scrollOffset - 40) / 100, 0), 1)
-        let centeredLogoIn = min(max((scrollOffset - 120) / 160, 0), 1)
-        let centeredLogoOut = 1 - min(max((scrollOffset - 620) / 180, 0), 1)
-        let centeredLogoOpacity = centeredLogoIn * centeredLogoOut
-
         ZStack {
-            // Layer 1: 沉浸式全屏背景图 + 滚动驱动模糊与暗雾遮罩
+            // Layer 1: GPU 缓存双层背景，切换阶段仅做纯 GPU opacity 过渡（零逐帧模糊重算）
             GeometryReader { proxy in
-                KFImage(backdropURL)
-                    .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
-                    .resizable()
-                    .placeholder {
-                        Color.gray.opacity(0.25)
-                    }
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .scaleEffect(1 + blurProgress * 0.06)
-                    .blur(radius: blurProgress * 44)
-                    .clipped()
-                    .overlay {
-                        LinearGradient(
-                            gradient: Gradient(colors: [
-                                .black.opacity(0.84),
-                                .black.opacity(0.42),
-                                .clear
-                            ]),
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                        .opacity(1 - blurProgress * 0.5)
-                    }
-                    .overlay {
-                        Color(white: 0.22)
-                            .opacity(blurProgress * 0.62)
-                    }
-            }
-            .ignoresSafeArea()
-
-            // Layer 2: 垂直内容流
-            GeometryReader { screenProxy in
-                let heroHeight = max(840, screenProxy.size.height - 130)
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 44) {
-                        // A. 首屏 Hero 区域
-                        heroSection(height: heroHeight)
-
-                        // B. 剧集列表
-                        if isEpisodesLoading || !episodes.isEmpty {
-                            episodesSection(headerOpacity: episodeHeaderOpacity)
+                ZStack {
+                    KFImage(backdropURL)
+                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
+                        .resizable()
+                        .placeholder {
+                            Color.gray.opacity(0.25)
                         }
-
-                        // C. 关联条目
-                        if !relatedSubjects.isEmpty {
-                            relatedSubjectsSection
-                        }
-
-                        // D. 角色与声优
-                        if !characters.isEmpty {
-                            charactersSection
-                        }
-
-                        // E. 制作人员
-                        if !persons.isEmpty {
-                            staffSection
-                        }
-
-                        // F. 番剧吐槽
-                        if !comments.isEmpty {
-                            commentsSection
-                        }
-
-                        // G. 底部深色信息与标签区
-                        let infoItems = AnimeDetailMetadataBuilder.buildInfoItems(
-                            subject: subject,
-                            episodesCount: episodes.count
-                        )
-                        let tagGroups = AnimeDetailMetadataBuilder.buildTagGroups(subject: subject)
-                        if !infoItems.isEmpty || !tagGroups.isEmpty {
-                            DetailFooterInfoTagsView(
-                                infoItems: infoItems,
-                                tagGroups: tagGroups
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .overlay {
+                            LinearGradient(
+                                gradient: Gradient(colors: [
+                                    .black.opacity(0.84),
+                                    .black.opacity(0.42),
+                                    .clear
+                                ]),
+                                startPoint: .bottom,
+                                endPoint: .top
                             )
-                            .focused($isFooterFocused)
-                            .padding(.top, 12)
+                            .opacity(stage == .hero ? 1 : 0.35)
+                            .animation(stageTransitionAnimation, value: stage)
                         }
-                    }
-                }
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    max(0, geometry.contentOffset.y)
-                } action: { _, newValue in
-                    scrollOffset = newValue
+
+                    KFImage(backdropURL)
+                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
+                        .resizable()
+                        .placeholder {
+                            Color.gray.opacity(0.25)
+                        }
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .scaleEffect(1.06)
+                        .blur(radius: 44)
+                        .clipped()
+                        .overlay {
+                            Color(white: 0.22)
+                                .opacity(0.62)
+                        }
+                        .id(backdropURL)
+                        .drawingGroup()
+                        .opacity(stage == .detail ? 1 : 0)
+                        .animation(stageTransitionAnimation, value: stage)
                 }
             }
             .ignoresSafeArea()
 
-            // Layer 3: 下翻时顶部居中节目 Logo / 标题过渡
-            VStack {
-                scrolledCenteredHeaderView
-                    .opacity(centeredLogoOpacity)
-                    .padding(.top, 24)
-                Spacer()
+            // Layer 2: 两段式独立舞台（常驻双舞台同步预览位置 + 非线性 spring 过渡 + UIKit ScrollView 焦点隔离）
+            GeometryReader { screenProxy in
+                let screenHeight = screenProxy.size.height
+                let heroHeight = max(840, screenHeight - 150)
+                let detailPeekOffsetY = max(0, screenHeight - 316)
+
+                ZStack(alignment: .top) {
+                    detailScrollView(screenWidth: screenProxy.size.width, screenHeight: screenHeight)
+                        .offset(y: stage == .detail ? 0 : detailPeekOffsetY)
+                        .animation(stageTransitionAnimation, value: stage)
+
+                    heroSection(height: heroHeight)
+                        .offset(y: stage == .hero ? 0 : -screenHeight)
+                        .opacity(stage == .hero ? 1 : 0)
+                        .animation(stageTransitionAnimation, value: stage)
+                        .disabled(stage != .hero)
+                        .allowsHitTesting(stage == .hero)
+                }
             }
-            .allowsHitTesting(false)
-            .ignoresSafeArea(edges: .top)
+            .ignoresSafeArea()
         }
         .onAppear {
-            focusedField = .playButton
+            AnimeDetailImageCache.configureIfNeeded()
+            if !hasAppearedOnce {
+                hasAppearedOnce = true
+                stage = .hero
+                hasScrolledBelowEpisodes = false
+                verticalScrollPosition.scrollTo(y: 0)
+                focusedField = lastHeroFocusField
+            } else {
+                restoreFocusAfterReturn()
+            }
+        }
+        .onDisappear {
+            stageFocusTask?.cancel()
         }
         .onChange(of: focusedField) { _, newField in
-            if newField != nil {
+            if let newField {
+                lastHeroFocusField = newField
                 dropShelfTitles()
             }
         }
         .onChange(of: isFooterFocused) { _, isFocused in
             if isFocused {
+                hasScrolledBelowEpisodes = true
+                lastDetailFocusTarget = .footer
                 dropShelfTitles()
             }
         }
@@ -244,6 +276,20 @@ struct AnimeDetailView: View {
             DetailCommentReaderSheet(comment: comment) {
                 selectedCommentForSheet = nil
             }
+        }
+        .sheet(isPresented: $showingAllCommentsSheet) {
+            DetailAllCommentsSheet(
+                comments: comments,
+                totalCount: commentsTotal,
+                isLoadingMore: isLoadingMoreComments,
+                hasMoreComments: hasMoreComments,
+                onLoadMore: {
+                    await loadMoreComments()
+                },
+                onClose: {
+                    showingAllCommentsSheet = false
+                }
+            )
         }
         .confirmationDialog(
             "检测到本地播放记录",
@@ -316,7 +362,7 @@ struct AnimeDetailView: View {
 
             HStack(alignment: .bottom, spacing: 40) {
                 VStack(alignment: .leading, spacing: 14) {
-                    if AnimeDetailMetadataBuilder.hasNewEpisodeBadge(episodes: episodes) {
+                    if cachedHasNewEpisodeBadge {
                         Text("新剧集")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
@@ -330,10 +376,10 @@ struct AnimeDetailView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .shadow(color: .black.opacity(0.55), radius: 8, x: 0, y: 3)
+                        .accessibilityIdentifier("detail_hero_title")
 
-                    let categoryLine = AnimeDetailMetadataBuilder.heroCategoryAndGenresText(subject: subject)
-                    if !categoryLine.isEmpty {
-                        Text(categoryLine)
+                    if !cachedHeroCategoryLine.isEmpty {
+                        Text(cachedHeroCategoryLine)
                             .font(.system(size: 28, weight: .medium))
                             .foregroundStyle(.white.opacity(0.88))
                             .lineLimit(1)
@@ -348,6 +394,14 @@ struct AnimeDetailView: View {
 
                     heroActionButtons
                         .padding(.top, 10)
+
+                    if !episodes.isEmpty {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("episodes_ready")
+                            .accessibilityIdentifier("detail_episodes_ready")
+                    }
                 }
 
                 Spacer(minLength: 20)
@@ -363,9 +417,63 @@ struct AnimeDetailView: View {
             .padding(.horizontal, 80)
             .padding(.bottom, 20)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: height, alignment: .bottomLeading)
-        .focusScope(focusNamespace)
-        .focusSection()
+        .focusScope(heroFocusNamespace)
+    }
+
+    private func detailScrollView(screenWidth: CGFloat, screenHeight: CGFloat) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                scrolledCenteredHeaderView
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 160, alignment: .center)
+                    .opacity(stage == .detail ? 1 : 0)
+                    .animation(stageTransitionAnimation, value: stage)
+                    .accessibilityIdentifier("detail_scrolled_header")
+
+                VStack(alignment: .leading, spacing: 44) {
+                    // B. 剧集列表
+                    if isEpisodesLoading || !episodes.isEmpty {
+                        episodesSection
+                    }
+
+                    // C. 关联条目
+                    if !relatedSubjects.isEmpty {
+                        relatedSubjectsSection
+                    }
+
+                    // D. 角色与声优
+                    if !characters.isEmpty {
+                        charactersSection
+                    }
+
+                    // E. 制作人员
+                    if !persons.isEmpty {
+                        staffSection
+                    }
+
+                    // F. 番剧吐槽
+                    if !comments.isEmpty {
+                        commentsSection(screenWidth: screenWidth)
+                    }
+
+                    // G. 底部深色信息与标签区
+                    if !cachedInfoItems.isEmpty || !cachedTagGroups.isEmpty {
+                        DetailFooterInfoTagsView(
+                            infoItems: cachedInfoItems,
+                            tagGroups: cachedTagGroups
+                        )
+                        .focused($isFooterFocused)
+                        .padding(.top, 12)
+                    }
+                }
+                .frame(minHeight: max(600, screenHeight - 160), alignment: .top)
+            }
+            .background(VerticalScrollViewInteractionBridge(isEnabled: stage == .detail))
+        }
+        .scrollPosition($verticalScrollPosition)
+        .focusScope(detailFocusNamespace)
     }
 
     private var heroActionButtons: some View {
@@ -377,8 +485,14 @@ struct AnimeDetailView: View {
                     .padding(.vertical, 10)
             }
             .buttonStyle(.glass)
-            .prefersDefaultFocus(true, in: focusNamespace)
+            .accessibilityIdentifier("detail_hero_play_button")
+            .prefersDefaultFocus(lastHeroFocusField == .playButton, in: heroFocusNamespace)
             .focused($focusedField, equals: .playButton)
+            .onMoveCommand { direction in
+                if direction == .down {
+                    enterDetailStage()
+                }
+            }
 
             Menu {
                 ForEach(subjectCollectionMenuOptions, id: \.rawValue) { option in
@@ -395,7 +509,14 @@ struct AnimeDetailView: View {
                     .padding(.vertical, 10)
             }
             .buttonStyle(.glass)
+            .accessibilityIdentifier("detail_hero_collection_button")
+            .prefersDefaultFocus(lastHeroFocusField == .collectionButton, in: heroFocusNamespace)
             .focused($focusedField, equals: .collectionButton)
+            .onMoveCommand { direction in
+                if direction == .down {
+                    enterDetailStage()
+                }
+            }
 
             Button(action: { showingFullInfo = true }) {
                 Image(systemName: "info")
@@ -405,7 +526,19 @@ struct AnimeDetailView: View {
             }
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
+            .accessibilityIdentifier("detail_hero_info_button")
+            .prefersDefaultFocus(lastHeroFocusField == .infoButton, in: heroFocusNamespace)
             .focused($focusedField, equals: .infoButton)
+            .onMoveCommand { direction in
+                if direction == .down {
+                    enterDetailStage()
+                }
+            }
+        }
+        .onMoveCommand { direction in
+            if direction == .down {
+                enterDetailStage()
+            }
         }
     }
 
@@ -429,31 +562,45 @@ struct AnimeDetailView: View {
 
     // MARK: - Content Sections
 
-    private func episodesSection(headerOpacity: CGFloat) -> some View {
+    private var preferredEpisodeIDForDetailEntry: Int? {
+        if let lastFocusedEpisodeID, episodes.contains(where: { $0.id == lastFocusedEpisodeID }) {
+            return lastFocusedEpisodeID
+        }
+        return firstUnwatchedEpisode?.id ?? episodes.first?.id
+    }
+
+    private var episodesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("剧集列表")
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 80)
-                .opacity(isShelfTitleLifted ? 1 : headerOpacity)
+                .opacity(stage == .detail ? 1 : 0)
                 .offset(y: isShelfTitleLifted ? -16 : 0)
+                .animation(stageTransitionAnimation, value: stage)
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isShelfTitleLifted)
 
             ScrollViewReader { scrollProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 28) {
+                    LazyHStack(alignment: .top, spacing: 40) {
                         if isEpisodesLoading && episodes.isEmpty {
                             ForEach(0..<6, id: \.self) { _ in
                                 EpisodeSkeletonCardView()
                             }
                         } else {
-                            ForEach(episodes, id: \.id) { episode in
+                            ForEach(Array(episodes.enumerated()), id: \.element.id) { index, episode in
+                                let text = cachedEpisodeTexts[episode.id]
                                 EpisodeCardView(
                                     episodeInfo: episode,
                                     sessionTitle: displayName,
                                     stillURL: episodeStills[episode.id],
                                     isWatched: effectiveIsWatched(for: episode),
                                     isFocused: focusedEpisodeID == episode.id,
+                                    precomputedTitleLine: text?.titleLine,
+                                    precomputedSynopsis: text?.synopsis,
+                                    precomputedAirdate: text?.airdate,
+                                    accessibilityID: "detail_episode_card_\(index)",
+                                    onMoveUp: returnToHeroStage,
                                     onOpenPlayer: {
                                         handleEpisodeCardTap(episode)
                                     },
@@ -462,6 +609,7 @@ struct AnimeDetailView: View {
                                     }
                                 )
                                 .id(episode.id)
+                                .prefersDefaultFocus(episode.id == preferredEpisodeIDForDetailEntry, in: detailFocusNamespace)
                                 .focused($focusedEpisodeID, equals: episode.id)
                             }
                         }
@@ -477,31 +625,58 @@ struct AnimeDetailView: View {
                     manualLeadingEpisodeID = newScrolledID
                     updateTitleLiftState(for: focusedEpisodeID)
                 }
-                .onChange(of: focusedEpisodeID) { _, newID in
-                    if newID != nil {
+                .onChange(of: focusedEpisodeID) { oldID, newID in
+                    if let newID {
+                        lastFocusedEpisodeID = newID
+                        lastDetailFocusTarget = .episode(newID)
                         dropShelfTitles(except: .episodes)
+                        if oldID == nil && stage == .detail && hasScrolledBelowEpisodes {
+                            hasScrolledBelowEpisodes = false
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.90)) {
+                                verticalScrollPosition.scrollTo(y: 0)
+                            }
+                        }
                     }
                     updateTitleLiftState(for: newID)
                 }
                 .onChange(of: firstUnwatchedEpisode?.id) { _, episodeID in
-                    guard let episodeID else { return }
-                    withAnimation(.easeInOut(duration: 0.25)) {
+                    guard let episodeID, lastFocusedEpisodeID == nil else { return }
+                    didPerformInitialEpisodeScroll = true
+                    if stage == .hero {
                         scrollProxy.scrollTo(episodeID, anchor: .leading)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            scrollProxy.scrollTo(episodeID, anchor: .leading)
+                        }
                     }
                 }
                 .onAppear {
-                    guard let episodeID = firstUnwatchedEpisode?.id else { return }
+                    guard !didPerformInitialEpisodeScroll,
+                          let targetID = preferredEpisodeIDForDetailEntry,
+                          targetID != episodes.first?.id else {
+                        return
+                    }
+                    didPerformInitialEpisodeScroll = true
                     DispatchQueue.main.async {
-                        scrollProxy.scrollTo(episodeID, anchor: .leading)
+                        scrollProxy.scrollTo(targetID, anchor: .leading)
                     }
                 }
+            }
+        }
+        .onMoveCommand { direction in
+            if direction == .up {
+                returnToHeroStage()
             }
         }
         .focusSection()
     }
 
     private var relatedSubjectsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let relatedMoveUpHandler: (() -> Void)? = (!isEpisodesLoading && episodes.isEmpty)
+            ? { returnToHeroStage() }
+            : nil
+
+        return VStack(alignment: .leading, spacing: 6) {
             Text("关联条目")
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
@@ -510,11 +685,13 @@ struct AnimeDetailView: View {
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isRelatedTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 40) {
-                    ForEach(relatedSubjects) { item in
+                LazyHStack(alignment: .top, spacing: 40) {
+                    ForEach(Array(relatedSubjects.enumerated()), id: \.element.id) { index, item in
                         DetailRelatedSubjectCardView(
                             item: item,
-                            isFocused: focusedRelatedSubjectID == item.id
+                            isFocused: focusedRelatedSubjectID == item.id,
+                            accessibilityID: "detail_related_card_\(index)",
+                            onMoveUp: relatedMoveUpHandler
                         ) {
                             guard item.type == 2 else { return }
                             openAnimeDetail(item.id)
@@ -535,7 +712,9 @@ struct AnimeDetailView: View {
                 updateRelatedTitleLiftState(for: focusedRelatedSubjectID)
             }
             .onChange(of: focusedRelatedSubjectID) { _, newID in
-                if newID != nil {
+                if let newID {
+                    hasScrolledBelowEpisodes = true
+                    lastDetailFocusTarget = .relatedSubject(newID)
                     dropShelfTitles(except: .related)
                 }
                 updateRelatedTitleLiftState(for: newID)
@@ -545,9 +724,7 @@ struct AnimeDetailView: View {
     }
 
     private var charactersSection: some View {
-        let displayedCharacters = Array(characters.prefix(30))
-
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("角色与声优")
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
@@ -556,8 +733,8 @@ struct AnimeDetailView: View {
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCharactersTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 50) {
-                    ForEach(displayedCharacters) { character in
+                LazyHStack(alignment: .top, spacing: 50) {
+                    ForEach(cachedDisplayedCharacters) { character in
                         DetailCircularPersonCardView(
                             imageURL: character.images?.preferredURL,
                             primaryText: character.name,
@@ -577,22 +754,22 @@ struct AnimeDetailView: View {
             .onChange(of: scrolledCharacterID) { _, newScrolledID in
                 guard let newScrolledID else { return }
                 manualLeadingCharacterID = newScrolledID
-                updateCharactersTitleLiftState(for: focusedCharacterID, in: displayedCharacters)
+                updateCharactersTitleLiftState(for: focusedCharacterID)
             }
             .onChange(of: focusedCharacterID) { _, newID in
-                if newID != nil {
+                if let newID {
+                    hasScrolledBelowEpisodes = true
+                    lastDetailFocusTarget = .character(newID)
                     dropShelfTitles(except: .characters)
                 }
-                updateCharactersTitleLiftState(for: newID, in: displayedCharacters)
+                updateCharactersTitleLiftState(for: newID)
             }
         }
         .focusSection()
     }
 
     private var staffSection: some View {
-        let displayedPersons = Array(dedupedPersons.prefix(30))
-
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("制作人员")
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
@@ -601,8 +778,8 @@ struct AnimeDetailView: View {
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isStaffTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 50) {
-                    ForEach(displayedPersons, id: \.uniqueKey) { person in
+                LazyHStack(alignment: .top, spacing: 50) {
+                    ForEach(cachedDisplayedPersons, id: \.uniqueKey) { person in
                         DetailCircularPersonCardView(
                             imageURL: person.images?.preferredURL,
                             primaryText: person.name,
@@ -622,21 +799,29 @@ struct AnimeDetailView: View {
             .onChange(of: scrolledStaffKey) { _, newScrolledKey in
                 guard let newScrolledKey else { return }
                 manualLeadingStaffKey = newScrolledKey
-                updateStaffTitleLiftState(for: focusedStaffKey, in: displayedPersons)
+                updateStaffTitleLiftState(for: focusedStaffKey)
             }
             .onChange(of: focusedStaffKey) { _, newKey in
-                if newKey != nil {
+                if let newKey {
+                    hasScrolledBelowEpisodes = true
+                    lastDetailFocusTarget = .staff(newKey)
                     dropShelfTitles(except: .staff)
                 }
-                updateStaffTitleLiftState(for: newKey, in: displayedPersons)
+                updateStaffTitleLiftState(for: newKey)
             }
         }
         .focusSection()
     }
 
-    private var commentsSection: some View {
-        let orderedCommentIDs: [CommentShelfItemID] =
-            comments.map { .comment($0.id) } + (comments.count < commentsTotal ? [.loadMore] : [])
+    private func commentsSection(screenWidth: CGFloat) -> some View {
+        let layout = AnimeDetailMetadataBuilder.buildCommentsShelfLayout(
+            comments: comments,
+            totalCount: commentsTotal,
+            availableWidth: max(960, screenWidth - 160),
+            cardHeight: 230,
+            spacing: 44
+        )
+        let firstCommentFocusID = layout.displayedComments.first.map { CommentShelfItemID.comment($0.id) }
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -654,59 +839,44 @@ struct AnimeDetailView: View {
             .offset(y: isCommentsTitleLifted ? -16 : 0)
             .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCommentsTitleLifted)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 30) {
-                    ForEach(comments) { item in
-                        DetailCommentCardView(comment: item) {
-                            selectedCommentForSheet = item
-                        }
-                        .id(CommentShelfItemID.comment(item.id))
-                        .focused($focusedCommentID, equals: .comment(item.id))
+            HStack(alignment: .top, spacing: 44) {
+                ForEach(Array(layout.displayedComments.enumerated()), id: \.element.id) { index, item in
+                    DetailCommentCardView(
+                        comment: item,
+                        cardWidth: layout.commentCardWidth,
+                        cardHeight: 230,
+                        accessibilityID: "detail_comment_card_\(index)"
+                    ) {
+                        selectedCommentForSheet = item
                     }
-
-                    if comments.count < commentsTotal {
-                        Button {
-                            Task {
-                                await loadMoreComments()
-                            }
-                        } label: {
-                            VStack(spacing: 12) {
-                                if isLoadingMoreComments {
-                                    ProgressView()
-                                        .tint(.white)
-                                } else {
-                                    Image(systemName: "ellipsis.circle")
-                                        .font(.system(size: 36, weight: .semibold))
-                                    Text("加载更多吐槽")
-                                        .font(.headline)
-                                }
-                            }
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 240, height: 230)
-                            .background(Color.white.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        }
-                        .buttonStyle(.card)
-                        .id(CommentShelfItemID.loadMore)
-                        .focused($focusedCommentID, equals: .loadMore)
-                    }
+                    .focused($focusedCommentID, equals: .comment(item.id))
                 }
-                .padding(.top, 22)
-                .padding(.bottom, 26)
-                .scrollTargetLayout()
+
+                if layout.showsAllCommentsCard {
+                    DetailAllCommentsCardView(
+                        size: layout.allCommentsCardWidth,
+                        accessibilityID: "detail_comments_all_button"
+                    ) {
+                        showingAllCommentsSheet = true
+                    }
+                    .focused($focusedCommentID, equals: .allComments)
+                } else {
+                    Spacer(minLength: 0)
+                }
             }
-            .contentMargins(.horizontal, 80, for: .scrollContent)
-            .scrollPosition(id: $scrolledCommentID)
-            .onChange(of: scrolledCommentID) { _, newScrolledID in
-                guard let newScrolledID else { return }
-                manualLeadingCommentID = newScrolledID
-                updateCommentsTitleLiftState(for: focusedCommentID, orderedIDs: orderedCommentIDs)
-            }
+            .padding(.horizontal, 80)
+            .padding(.top, 22)
+            .padding(.bottom, 26)
             .onChange(of: focusedCommentID) { _, newID in
-                if newID != nil {
+                if let newID {
+                    hasScrolledBelowEpisodes = true
+                    lastDetailFocusTarget = .comment(newID)
                     dropShelfTitles(except: .comments)
                 }
-                updateCommentsTitleLiftState(for: newID, orderedIDs: orderedCommentIDs)
+                let shouldLift = (newID != nil && newID == firstCommentFocusID)
+                if isCommentsTitleLifted != shouldLift {
+                    isCommentsTitleLifted = shouldLift
+                }
             }
         }
         .focusSection()
@@ -741,6 +911,155 @@ struct AnimeDetailView: View {
             }
         }
         .padding(60)
+    }
+
+    // MARK: - Vertical Stage Transition Logic
+
+    private var hasLowerDetailContent: Bool {
+        if isEpisodesLoading || !episodes.isEmpty || !relatedSubjects.isEmpty || !characters.isEmpty || !persons.isEmpty || !comments.isEmpty {
+            return true
+        }
+        return !cachedInfoItems.isEmpty || !cachedTagGroups.isEmpty
+    }
+
+    private var isAnyDetailItemFocused: Bool {
+        focusedEpisodeID != nil
+            || focusedRelatedSubjectID != nil
+            || focusedCharacterID != nil
+            || focusedStaffKey != nil
+            || focusedCommentID != nil
+            || isFooterFocused
+    }
+
+    private func enterDetailStage() {
+        guard stage == .hero, hasLowerDetailContent else { return }
+        stageFocusTask?.cancel()
+        hasScrolledBelowEpisodes = false
+        if let currentField = focusedField {
+            lastHeroFocusField = currentField
+        }
+        verticalScrollPosition.scrollTo(y: 0)
+        withAnimation(stageTransitionAnimation) {
+            stage = .detail
+        }
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, stage == .detail else { return }
+            focusTopmostDetailItem()
+            verticalScrollPosition.scrollTo(y: 0)
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, stage == .detail else { return }
+            if !isAnyDetailItemFocused {
+                focusTopmostDetailItem()
+            }
+            if !hasScrolledBelowEpisodes {
+                verticalScrollPosition.scrollTo(y: 0)
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, stage == .detail else { return }
+            if !isAnyDetailItemFocused {
+                focusTopmostDetailItem()
+            }
+            if !hasScrolledBelowEpisodes {
+                verticalScrollPosition.scrollTo(y: 0)
+            }
+            try? await Task.sleep(for: .milliseconds(130))
+            guard !Task.isCancelled, stage == .detail else { return }
+            if !isAnyDetailItemFocused {
+                focusTopmostDetailItem()
+            }
+            if !hasScrolledBelowEpisodes {
+                verticalScrollPosition.scrollTo(y: 0)
+            }
+        }
+    }
+
+    private func returnToHeroStage() {
+        guard stage == .detail else { return }
+        stageFocusTask?.cancel()
+        if let currentEpisode = focusedEpisodeID {
+            lastFocusedEpisodeID = currentEpisode
+        }
+        hasScrolledBelowEpisodes = false
+        dropShelfTitles()
+        verticalScrollPosition.scrollTo(y: 0)
+        focusedEpisodeID = nil
+        focusedRelatedSubjectID = nil
+        withAnimation(stageTransitionAnimation) {
+            stage = .hero
+        }
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, stage == .hero else { return }
+            focusedField = lastHeroFocusField
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+            focusedField = lastHeroFocusField
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+            focusedField = lastHeroFocusField
+        }
+    }
+
+    private func restoreFocusAfterReturn() {
+        stageFocusTask?.cancel()
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            switch stage {
+            case .hero:
+                focusedField = lastHeroFocusField
+                try? await Task.sleep(for: .milliseconds(70))
+                guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+                focusedField = lastHeroFocusField
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+                focusedField = lastHeroFocusField
+            case .detail:
+                focusSavedDetailTarget()
+                try? await Task.sleep(for: .milliseconds(70))
+                guard !Task.isCancelled, stage == .detail, !isAnyDetailItemFocused else { return }
+                focusSavedDetailTarget()
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, stage == .detail, !isAnyDetailItemFocused else { return }
+                focusSavedDetailTarget()
+            }
+        }
+    }
+
+    private func focusSavedDetailTarget() {
+        switch lastDetailFocusTarget {
+        case .episode(let id) where episodes.contains(where: { $0.id == id }):
+            focusedEpisodeID = id
+        case .relatedSubject(let id) where relatedSubjects.contains(where: { $0.id == id }):
+            focusedRelatedSubjectID = id
+        case .character(let id) where characters.contains(where: { $0.id == id }):
+            focusedCharacterID = id
+        case .staff(let key) where cachedDedupedPersons.contains(where: { $0.uniqueKey == key }):
+            focusedStaffKey = key
+        case .comment(let id):
+            focusedCommentID = id
+        case .footer:
+            isFooterFocused = true
+        default:
+            focusTopmostDetailItem()
+        }
+    }
+
+    private func focusTopmostDetailItem() {
+        if !episodes.isEmpty {
+            focusedEpisodeID = preferredEpisodeIDForDetailEntry
+        } else if let firstRelated = relatedSubjects.first {
+            focusedRelatedSubjectID = firstRelated.id
+        } else if let firstCharacter = cachedDisplayedCharacters.first {
+            focusedCharacterID = firstCharacter.id
+        } else if let firstPerson = cachedDisplayedPersons.first {
+            focusedStaffKey = firstPerson.uniqueKey
+        } else if let firstComment = comments.first {
+            focusedCommentID = .comment(firstComment.id)
+        } else {
+            isFooterFocused = true
+        }
     }
 
     // MARK: - Shelf Title Lift Logic
@@ -793,7 +1112,7 @@ struct AnimeDetailView: View {
     private func updateTitleLiftState(for episodeID: Int?) {
         updateShelfTitleLift(
             for: episodeID,
-            orderedIDs: episodes.map(\.id),
+            orderedIDs: cachedEpisodeIDs,
             scrolledID: scrolledEpisodeID,
             fallbackLeadingID: firstUnwatchedEpisode?.id,
             manualLeadingID: &manualLeadingEpisodeID,
@@ -804,7 +1123,7 @@ struct AnimeDetailView: View {
     private func updateRelatedTitleLiftState(for subjectID: Int?) {
         updateShelfTitleLift(
             for: subjectID,
-            orderedIDs: relatedSubjects.map(\.id),
+            orderedIDs: cachedRelatedSubjectIDs,
             scrolledID: scrolledRelatedSubjectID,
             fallbackLeadingID: relatedSubjects.first?.id,
             manualLeadingID: &manualLeadingRelatedSubjectID,
@@ -812,45 +1131,25 @@ struct AnimeDetailView: View {
         )
     }
 
-    private func updateCharactersTitleLiftState(
-        for characterID: Int?,
-        in displayedCharacters: [BgmRelatedCharacterDTO]
-    ) {
+    private func updateCharactersTitleLiftState(for characterID: Int?) {
         updateShelfTitleLift(
             for: characterID,
-            orderedIDs: displayedCharacters.map(\.id),
+            orderedIDs: cachedDisplayedCharacterIDs,
             scrolledID: scrolledCharacterID,
-            fallbackLeadingID: displayedCharacters.first?.id,
+            fallbackLeadingID: cachedDisplayedCharacters.first?.id,
             manualLeadingID: &manualLeadingCharacterID,
             isLifted: &isCharactersTitleLifted
         )
     }
 
-    private func updateStaffTitleLiftState(
-        for personKey: String?,
-        in displayedPersons: [BgmRelatedPersonDTO]
-    ) {
+    private func updateStaffTitleLiftState(for personKey: String?) {
         updateShelfTitleLift(
             for: personKey,
-            orderedIDs: displayedPersons.map(\.uniqueKey),
+            orderedIDs: cachedDisplayedPersonKeys,
             scrolledID: scrolledStaffKey,
-            fallbackLeadingID: displayedPersons.first?.uniqueKey,
+            fallbackLeadingID: cachedDisplayedPersons.first?.uniqueKey,
             manualLeadingID: &manualLeadingStaffKey,
             isLifted: &isStaffTitleLifted
-        )
-    }
-
-    private func updateCommentsTitleLiftState(
-        for commentID: CommentShelfItemID?,
-        orderedIDs: [CommentShelfItemID]
-    ) {
-        updateShelfTitleLift(
-            for: commentID,
-            orderedIDs: orderedIDs,
-            scrolledID: scrolledCommentID,
-            fallbackLeadingID: orderedIDs.first,
-            manualLeadingID: &manualLeadingCommentID,
-            isLifted: &isCommentsTitleLifted
         )
     }
 
@@ -914,27 +1213,19 @@ struct AnimeDetailView: View {
     }
 
     private var watchedEpisodeIDs: Set<Int> {
-        Set(
-            userEpisodeCollectionTypesByEpisodeID.compactMap { episodeID, type in
-                type == 2 ? episodeID : nil
-            }
-        )
+        cachedWatchedEpisodeIDs
     }
 
     private var hasWatchedRecord: Bool {
-        episodes.contains(where: effectiveIsWatched(for:))
+        cachedHasWatchedRecord
     }
 
     private var allEpisodesWatched: Bool {
-        !episodes.isEmpty && episodes.allSatisfy(effectiveIsWatched(for:))
+        cachedAllEpisodesWatched
     }
 
     private var firstUnwatchedEpisode: BgmEpisodeInfo? {
-        if hasWatchedRecord,
-           let first = episodes.first(where: { !effectiveIsWatched(for: $0) }) {
-            return first
-        }
-        return episodes.first
+        cachedFirstUnwatchedEpisode
     }
 
     private var playButtonTitle: String {
@@ -1006,6 +1297,74 @@ struct AnimeDetailView: View {
             print("Failed to load current profile: \(error)")
         }
 
+        await MainActor.run {
+            if episodes.isEmpty {
+                isEpisodesLoading = true
+            }
+        }
+        let episodesTask = Task {
+            do {
+                let response = try await bgmRepo.getEpisodes(id: bgmId)
+                await MainActor.run {
+                    episodes = response.data
+                    isEpisodesLoading = false
+                    rebuildEpisodeCaches()
+                }
+                Task {
+                    let stills = await TMDBEpisodeStillRepository.shared.getEpisodeStills(
+                        subjectId: bgmId,
+                        episodes: response.data,
+                        database: database
+                    )
+                    self.episodeStills = stills
+                }
+            } catch {
+                await MainActor.run {
+                    isEpisodesLoading = false
+                }
+                print("Failed to load episodes: \(error)")
+            }
+        }
+
+        // 四个次级栏目各自独立并发加载并立即渲染，避免任一慢请求拖累其他栏目
+        Task {
+            guard let fetchedRelated = try? await bgmRepo.getRelatedSubjects(subjectID: bgmId) else { return }
+            let prepared = AnimeDetailMetadataBuilder.prepareRelatedSubjects(fetchedRelated)
+            await MainActor.run {
+                self.relatedSubjects = prepared
+                self.rebuildRelatedCaches()
+            }
+        }
+
+        Task {
+            guard let fetchedCharacters = try? await bgmRepo.getSubjectCharacters(subjectID: bgmId) else { return }
+            await MainActor.run {
+                self.characters = fetchedCharacters
+                self.rebuildCharacterCaches()
+            }
+        }
+
+        Task {
+            guard let fetchedPersons = try? await bgmRepo.getSubjectPersons(subjectID: bgmId) else { return }
+            await MainActor.run {
+                self.persons = fetchedPersons
+                self.rebuildStaffCaches()
+            }
+        }
+
+        Task {
+            guard let fetchedComments = try? await bgmRepo.getSubjectComments(subjectID: bgmId, limit: 20, offset: 0) else { return }
+            let nonEmpty = fetchedComments.data
+                .filter { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .sorted { $0.updatedAt > $1.updatedAt }
+            await MainActor.run {
+                self.comments = nonEmpty
+                self.commentsTotal = fetchedComments.total
+                self.commentsNextOffset = fetchedComments.data.count
+                self.hasMoreComments = !fetchedComments.data.isEmpty && fetchedComments.data.count < fetchedComments.total
+            }
+        }
+
         do {
             let detail = try await bgmRepo.getSubject(subjectID: bgmId)
             await MainActor.run {
@@ -1013,6 +1372,7 @@ struct AnimeDetailView: View {
                 if let large = detail.images?.large {
                     backdropURL = URL(string: large)
                 }
+                rebuildSubjectCaches()
             }
 
             let tmdbRepo = TMDBRepository()
@@ -1028,58 +1388,7 @@ struct AnimeDetailView: View {
             print("Failed to load subject detail: \(error)")
         }
 
-        isEpisodesLoading = true
-        do {
-            let response = try await bgmRepo.getEpisodes(id: bgmId)
-            await MainActor.run {
-                episodes = response.data
-                isEpisodesLoading = false
-            }
-            Task {
-                let stills = await TMDBEpisodeStillRepository.shared.getEpisodeStills(
-                    subjectId: bgmId,
-                    episodes: response.data,
-                    database: database
-                )
-                self.episodeStills = stills
-            }
-        } catch {
-            await MainActor.run {
-                isEpisodesLoading = false
-            }
-            print("Failed to load episodes: \(error)")
-        }
-
-        // 异步并发拉取关联条目、演职员与吐槽箱
-        Task {
-            async let relatedTask = try? bgmRepo.getRelatedSubjects(subjectID: bgmId)
-            async let charactersTask = try? bgmRepo.getSubjectCharacters(subjectID: bgmId)
-            async let personsTask = try? bgmRepo.getSubjectPersons(subjectID: bgmId)
-            async let commentsTask = try? bgmRepo.getSubjectComments(subjectID: bgmId, limit: 20, offset: 0)
-
-            let (fetchedRelated, fetchedCharacters, fetchedPersons, fetchedComments) = await (
-                relatedTask,
-                charactersTask,
-                personsTask,
-                commentsTask
-            )
-
-            await MainActor.run {
-                if let fetchedRelated {
-                    self.relatedSubjects = AnimeDetailMetadataBuilder.prepareRelatedSubjects(fetchedRelated)
-                }
-                if let fetchedCharacters {
-                    self.characters = fetchedCharacters
-                }
-                if let fetchedPersons {
-                    self.persons = fetchedPersons
-                }
-                if let fetchedComments {
-                    self.comments = fetchedComments.data.filter { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                    self.commentsTotal = fetchedComments.total
-                }
-            }
-        }
+        await episodesTask.value
 
         if let profile = authenticatedProfile,
            profile.isAuthenticated,
@@ -1096,6 +1405,7 @@ struct AnimeDetailView: View {
                     localResumeSecondsByEpisodeID = Dictionary(
                         uniqueKeysWithValues: localStates.map { ($0.episodeID, $0.playheadSeconds) }
                     )
+                    rebuildWatchCaches()
                 }
             } catch {
                 print("Failed to load local episode watch states: \(error)")
@@ -1106,6 +1416,7 @@ struct AnimeDetailView: View {
                 didLoadSubjectCollectionState = false
                 userEpisodeCollectionTypesByEpisodeID = [:]
                 localResumeSecondsByEpisodeID = [:]
+                rebuildWatchCaches()
             }
         }
 
@@ -1240,6 +1551,7 @@ struct AnimeDetailView: View {
 
             await MainActor.run {
                 localResumeSecondsByEpisodeID[episode.id] = 0
+                rebuildWatchCaches()
                 detailRefreshToken += 1
             }
         } catch {
@@ -1292,6 +1604,7 @@ struct AnimeDetailView: View {
                 userEpisodeCollectionTypesByEpisodeID = Dictionary(
                     uniqueKeysWithValues: collections.map { ($0.episode.id, $0.type) }
                 )
+                rebuildWatchCaches()
             }
         } catch {
             print("Failed to load user episode collections: \(error)")
@@ -1336,6 +1649,7 @@ struct AnimeDetailView: View {
             }
             await MainActor.run {
                 localResumeSecondsByEpisodeID[episode.id] = playheadSeconds
+                rebuildWatchCaches()
             }
             return playheadSeconds
         } catch {
@@ -1348,32 +1662,124 @@ struct AnimeDetailView: View {
         if let localResumeSeconds = localResumeSecondsByEpisodeID[episode.id], localResumeSeconds > 0 {
             return false
         }
-        return watchedEpisodeIDs.contains(episode.id)
+        return cachedWatchedEpisodeIDs.contains(episode.id)
     }
 
-    private var dedupedPersons: [BgmRelatedPersonDTO] {
+    // MARK: - Derived Metadata Cache Builders
+
+    private func rebuildSubjectCaches() {
+        cachedInfoItems = AnimeDetailMetadataBuilder.buildInfoItems(
+            subject: subject,
+            episodesCount: episodes.count
+        )
+        cachedTagGroups = AnimeDetailMetadataBuilder.buildTagGroups(subject: subject)
+        cachedHeroCategoryLine = AnimeDetailMetadataBuilder.heroCategoryAndGenresText(subject: subject)
+    }
+
+    private func rebuildEpisodeCaches() {
+        cachedEpisodeIDs = episodes.map(\.id)
+        cachedHasNewEpisodeBadge = AnimeDetailMetadataBuilder.hasNewEpisodeBadge(episodes: episodes)
+
+        var texts: [Int: EpisodeDisplayText] = [:]
+        texts.reserveCapacity(episodes.count)
+        for episode in episodes {
+            let value = episode.ep > 0 ? episode.ep : episode.sort
+            let epNum = value.rounded() == value ? String(Int(value)) : String(value)
+            let cnTitle = episode.nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = cnTitle.isEmpty ? rawTitle : cnTitle
+            let titleLine = resolvedTitle.isEmpty ? "第 \(epNum) 集" : "第 \(epNum) 集：\(resolvedTitle)"
+
+            let rawSynopsis = AnimeDetailMetadataBuilder.cleanedEpisodeSynopsis(episode.desc)
+            let rawDate = AnimeDetailMetadataBuilder.formatEpisodeAirdate(episode.airdate)
+
+            texts[episode.id] = EpisodeDisplayText(
+                titleLine: titleLine,
+                synopsis: rawSynopsis.isEmpty ? " " : rawSynopsis,
+                airdate: rawDate.isEmpty ? " " : rawDate
+            )
+        }
+        cachedEpisodeTexts = texts
+        rebuildWatchCaches()
+        rebuildSubjectCaches()
+    }
+
+    private func rebuildWatchCaches() {
+        let watched = Set(
+            userEpisodeCollectionTypesByEpisodeID.compactMap { episodeID, type in
+                type == 2 ? episodeID : nil
+            }
+        )
+        cachedWatchedEpisodeIDs = watched
+
+        let isWatched: (BgmEpisodeInfo) -> Bool = { episode in
+            if let localResume = localResumeSecondsByEpisodeID[episode.id], localResume > 0 {
+                return false
+            }
+            return watched.contains(episode.id)
+        }
+
+        let hasRecord = episodes.contains(where: isWatched)
+        cachedHasWatchedRecord = hasRecord
+        cachedAllEpisodesWatched = !episodes.isEmpty && episodes.allSatisfy(isWatched)
+        if hasRecord, let firstUnwatched = episodes.first(where: { !isWatched($0) }) {
+            cachedFirstUnwatchedEpisode = firstUnwatched
+        } else {
+            cachedFirstUnwatchedEpisode = episodes.first
+        }
+    }
+
+    private func rebuildRelatedCaches() {
+        cachedRelatedSubjectIDs = relatedSubjects.map(\.id)
+    }
+
+    private func rebuildCharacterCaches() {
+        let displayed = Array(characters.prefix(30))
+        cachedDisplayedCharacters = displayed
+        cachedDisplayedCharacterIDs = displayed.map(\.id)
+    }
+
+    private func rebuildStaffCaches() {
         var seen = Set<String>()
-        return persons.filter { seen.insert($0.uniqueKey).inserted }
+        let deduped = persons.filter { seen.insert($0.uniqueKey).inserted }
+        cachedDedupedPersons = deduped
+        let displayed = Array(deduped.prefix(30))
+        cachedDisplayedPersons = displayed
+        cachedDisplayedPersonKeys = displayed.map(\.uniqueKey)
     }
 
     private func loadMoreComments() async {
-        guard !isLoadingMoreComments, comments.count < commentsTotal else { return }
+        guard !isLoadingMoreComments, hasMoreComments else { return }
         isLoadingMoreComments = true
         defer { isLoadingMoreComments = false }
 
         do {
-            let response = try await BangumiRepository().getSubjectComments(
-                subjectID: bgmId,
-                limit: 20,
-                offset: comments.count
-            )
-            let filtered = response.data.filter { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            await MainActor.run {
-                var existing = Set(comments.map(\.id))
-                for item in filtered where existing.insert(item.id).inserted {
-                    comments.append(item)
+            var remainingAttempts = 3
+            var appendedAny = false
+
+            while remainingAttempts > 0 && hasMoreComments && !appendedAny {
+                remainingAttempts -= 1
+                let requestOffset = commentsNextOffset
+                let response = try await BangumiRepository().getSubjectComments(
+                    subjectID: bgmId,
+                    limit: 20,
+                    offset: requestOffset
+                )
+                let batch = response.data
+                    .filter { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .sorted { $0.updatedAt > $1.updatedAt }
+
+                await MainActor.run {
+                    commentsNextOffset = requestOffset + response.data.count
+                    commentsTotal = max(commentsTotal, response.total)
+                    hasMoreComments = !response.data.isEmpty && commentsNextOffset < commentsTotal
+
+                    var existing = Set(comments.map(\.id))
+                    for item in batch where existing.insert(item.id).inserted {
+                        comments.append(item)
+                        appendedAny = true
+                    }
                 }
-                commentsTotal = max(commentsTotal, response.total)
             }
         } catch {
             print("Failed to load more comments: \(error)")
@@ -1467,5 +1873,85 @@ struct AnimeDetailView_Previews: PreviewProvider {
     static var previews: some View {
         AnimeDetailView(bgmId: 515759, openEpisodePlayer: { _, _, _, _ in })
             .previewDevice("Apple TV 4K (3rd generation)")
+    }
+}
+
+private enum AnimeDetailImageCache {
+    private static var didConfigure = false
+
+    static func configureIfNeeded() {
+        guard !didConfigure else { return }
+        didConfigure = true
+
+        let costLimit = ImageCache.default.memoryStorage.config.totalCostLimit
+        if costLimit == 0 || costLimit > 160 * 1024 * 1024 {
+            ImageCache.default.memoryStorage.config.totalCostLimit = 120 * 1024 * 1024
+        }
+        let countLimit = ImageCache.default.memoryStorage.config.countLimit
+        if countLimit == Int.max || countLimit > 220 {
+            ImageCache.default.memoryStorage.config.countLimit = 180
+        }
+    }
+}
+
+private struct VerticalScrollViewInteractionBridge: UIViewRepresentable {
+    let isEnabled: Bool
+
+    func makeUIView(context: Context) -> InteractionBridgeView {
+        let view = InteractionBridgeView()
+        view.isHidden = false
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isInteractionEnabledForScrollView = isEnabled
+        return view
+    }
+
+    func updateUIView(_ uiView: InteractionBridgeView, context: Context) {
+        uiView.isInteractionEnabledForScrollView = isEnabled
+        uiView.applyInteractionState()
+    }
+}
+
+private final class InteractionBridgeView: UIView {
+    var isInteractionEnabledForScrollView: Bool = true {
+        didSet {
+            applyInteractionState()
+        }
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        applyInteractionState()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        applyInteractionState()
+    }
+
+    func applyInteractionState() {
+        if let scrollView = enclosingScrollView {
+            if scrollView.isUserInteractionEnabled != isInteractionEnabledForScrollView {
+                scrollView.isUserInteractionEnabled = isInteractionEnabledForScrollView
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let scrollView = self.enclosingScrollView else { return }
+                if scrollView.isUserInteractionEnabled != self.isInteractionEnabledForScrollView {
+                    scrollView.isUserInteractionEnabled = self.isInteractionEnabledForScrollView
+                }
+            }
+        }
+    }
+
+    private var enclosingScrollView: UIScrollView? {
+        var current = superview
+        while let view = current {
+            if let scrollView = view as? UIScrollView {
+                return scrollView
+            }
+            current = view.superview
+        }
+        return nil
     }
 }

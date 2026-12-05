@@ -458,6 +458,325 @@ final class AniTVUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["连接至 Bangumi"].exists, "Expected login sheet to dismiss on Menu press")
     }
 
+    @MainActor
+    func testAnimeDetailHeroAndEpisodeStageNavigation() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // Handle OOBE if simulator has no profile yet
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        // Wait until Home is ready
+        let readyDeadline = Date().addingTimeInterval(40)
+        while Date() < readyDeadline {
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        // Open anime 7843 (魔法禁书目录 第二季: 24 episodes + related + cast + staff + comments)
+        app.open(URL(string: "anitv://anime/7843")!)
+
+        let playButton = app.buttons["detail_hero_play_button"].firstMatch
+        let episodesReadyMarker = app.descendants(matching: .any)["detail_episodes_ready"].firstMatch
+        let ep0 = app.buttons["detail_episode_card_0"].firstMatch
+        let ep6 = app.buttons["detail_episode_card_6"].firstMatch
+
+        XCTAssertTrue(playButton.waitForExistence(timeout: 20), "Expected Hero play button to appear")
+        XCTAssertTrue(episodesReadyMarker.waitForExistence(timeout: 20), "Expected episodes to finish loading")
+        XCTAssertTrue(ep0.waitForExistence(timeout: 10), "Expected episode 0 card to be mounted")
+
+        // Allow initial Hero focus & TMDB backdrop/logo to settle
+        usleep(1_000_000)
+        XCTAssertTrue(isFocused(playButton), "Expected Hero play button to hold initial focus")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_detail_1_hero.png")
+        )
+
+        // Cycle 1: Down -> Episode stage (Hero slides off-screen smoothly)
+        remote.press(.down)
+        usleep(800_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_detail_2_episodes.png")
+        )
+        let focusedSummary = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "hasFocus == true"))
+            .allElementsBoundByIndex
+            .map { "\($0.elementType.rawValue):\($0.identifier):\($0.label)" }
+        XCTAssertFalse(isFocused(playButton), "Expected Hero play button to lose focus after moving down; focused=\(focusedSummary)")
+        XCTAssertTrue(isFocused(ep0), "Expected episode 0 card to gain focus after moving down from Hero; focused=\(focusedSummary)")
+
+        // Move right 6 times to ep6 (scrolls horizontal episode shelf past first page!)
+        for _ in 0..<6 {
+            remote.press(.right)
+            usleep(280_000)
+        }
+        usleep(450_000)
+        let ep6FocusedSummary = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "hasFocus == true"))
+            .allElementsBoundByIndex
+            .map { "\($0.elementType.rawValue):\($0.identifier):\($0.label)" }
+        XCTAssertTrue(ep6.waitForExistence(timeout: 3), "Expected episode 6 card to exist")
+        XCTAssertFalse(ep0.exists && isFocused(ep0), "Expected focus to move past episode 0")
+        XCTAssertTrue(isFocused(ep6), "Expected focus on episode 6 before testing UP return; focused=\(ep6FocusedSummary)")
+
+        // Critical regression check: Pressing UP from scrolled non-first episode (ep6) must return directly to Hero playButton!
+        remote.press(.up)
+        usleep(800_000)
+        XCTAssertFalse(ep0.exists && isFocused(ep0), "Expected UP from ep6 NOT to jump sideways to ep0")
+        XCTAssertFalse(ep6.exists && isFocused(ep6), "Expected ep6 to lose focus when returning to Hero")
+        XCTAssertTrue(isFocused(playButton), "Expected UP from scrolled episode card to return focus to Hero playButton")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_detail_3_back_to_hero.png")
+        )
+
+        // Cycle 2: Verify repeated Hero <-> Episode transitions remain responsive & keep scrolled position
+        remote.press(.down)
+        usleep(800_000)
+        XCTAssertTrue(isFocused(ep6) || !isFocused(playButton), "Expected 2nd Down transition to focus episode list cleanly")
+        XCTAssertTrue(isFocused(ep6), "Expected 2nd Down transition to resume at ep6")
+        remote.press(.right)
+        usleep(350_000)
+        remote.press(.up)
+        usleep(800_000)
+        XCTAssertTrue(isFocused(playButton), "Expected 2nd UP transition from non-first episode to return to Hero playButton")
+
+        // Cycle 3: Enter detail stage and press Down again to scroll centered Logo upward off-screen
+        remote.press(.down)
+        usleep(800_000)
+        remote.press(.down)
+        usleep(800_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_detail_4_scrolled_down.png")
+        )
+
+        // Cycle 4: Open a related anime from scrolled 关联条目, press Menu to pop back, and verify return lands back on 关联条目 (NOT Hero!)
+        let related0 = app.buttons["detail_related_card_0"].firstMatch
+        XCTAssertTrue(related0.waitForExistence(timeout: 5), "Expected first related subject card to exist")
+        for _ in 0..<8 {
+            if isFocused(related0) { break }
+            remote.press(.left)
+            usleep(260_000)
+        }
+        XCTAssertTrue(isFocused(related0), "Expected focus on first related subject card before opening it")
+        remote.press(.select)
+
+        let pushedHeroTitle = app.staticTexts
+            .matching(NSPredicate(format: "identifier == 'detail_hero_title' AND label == %@", "魔法禁书目录 第三季"))
+            .firstMatch
+        XCTAssertTrue(pushedHeroTitle.waitForExistence(timeout: 15), "Expected pushed related anime detail screen to appear")
+        usleep(600_000)
+
+        remote.press(.menu)
+        let originalHeroTitle = app.staticTexts
+            .matching(NSPredicate(format: "identifier == 'detail_hero_title' AND label == %@", "魔法禁书目录 第二季"))
+            .firstMatch
+        XCTAssertTrue(originalHeroTitle.waitForExistence(timeout: 8), "Expected Menu press to pop back to original anime detail screen")
+        usleep(900_000)
+        XCTAssertFalse(pushedHeroTitle.exists, "Expected Menu press to pop back from pushed anime detail screen")
+        XCTAssertFalse(isFocused(playButton), "Expected returning from pushed page NOT to reset to Hero playButton")
+        XCTAssertTrue(isFocused(related0), "Expected returning from pushed page to restore focus on exact 关联条目 card")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_detail_5_returned_from_related.png")
+        )
+
+        // Verify UP from returned 关联条目 still goes back to 剧集列表 -> Hero smoothly
+        remote.press(.up)
+        usleep(600_000)
+        XCTAssertFalse(isFocused(related0), "Expected UP from returned 关联条目 to move back to 剧集列表")
+        remote.press(.up)
+        usleep(800_000)
+        XCTAssertTrue(isFocused(playButton), "Expected UP from 剧集列表 after pop return to reach Hero playButton")
+    }
+
+    @MainActor
+    func testAnimeDetailCommentsSectionAndAllCommentsSheet() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        let readyDeadline = Date().addingTimeInterval(40)
+        while Date() < readyDeadline {
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        app.open(URL(string: "anitv://anime/7843")!)
+
+        let playButton = app.buttons["detail_hero_play_button"].firstMatch
+        let allBtn = app.buttons["detail_comments_all_button"].firstMatch
+        let c0 = app.buttons["detail_comment_card_0"].firstMatch
+        let c1 = app.buttons["detail_comment_card_1"].firstMatch
+        let c2 = app.buttons["detail_comment_card_2"].firstMatch
+        let c3 = app.buttons["detail_comment_card_3"].firstMatch
+
+        XCTAssertTrue(playButton.waitForExistence(timeout: 20), "Expected Hero play button to appear")
+        XCTAssertTrue(allBtn.waitForExistence(timeout: 20), "Expected All Comments square card to load")
+        XCTAssertTrue(c0.exists && c1.exists && c2.exists, "Expected exactly 3 comment cards before All Comments card")
+        XCTAssertFalse(c3.exists, "Expected at most 3 comment cards on the detail shelf")
+
+        // Navigate downward to the 番剧吐槽 shelf
+        let shelfTargets = [c0, c1, c2, allBtn]
+        for _ in 0..<8 {
+            if shelfTargets.contains(where: { isFocused($0) }) {
+                break
+            }
+            remote.press(.down)
+            usleep(550_000)
+        }
+        XCTAssertTrue(
+            shelfTargets.contains(where: { isFocused($0) }),
+            "Expected focus to reach 番剧吐槽 shelf"
+        )
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_comments_1_shelf.png")
+        )
+
+        // Move right to All Comments card and open the Liquid Glass vertical sheet
+        for _ in 0..<5 {
+            if isFocused(allBtn) { break }
+            remote.press(.right)
+            usleep(260_000)
+        }
+        XCTAssertTrue(isFocused(allBtn), "Expected focus on 所有评论 square card")
+        remote.press(.select)
+
+        let sheet = app.descendants(matching: .any)["detail_all_comments_sheet"].firstMatch
+        let row0 = app.descendants(matching: .any)["detail_all_comments_row_0"].firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 6), "Expected Liquid Glass All Comments sheet to appear")
+        XCTAssertTrue(row0.waitForExistence(timeout: 6), "Expected first comment row inside sheet")
+        XCTAssertFalse(app.buttons["写评价"].exists || app.staticTexts["写评价"].exists, "Expected no 写评价 button inside sheet")
+        usleep(450_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_comments_2_sheet.png")
+        )
+
+        // Scroll vertically down inside All Comments sheet
+        for _ in 0..<6 {
+            remote.press(.down)
+            usleep(260_000)
+        }
+        usleep(450_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_comments_3_sheet_scrolled.png")
+        )
+
+        // Dismiss via Menu and confirm focus returns to 所有评论 card
+        remote.press(.menu)
+        usleep(700_000)
+        XCTAssertFalse(sheet.exists, "Expected Menu press to close All Comments sheet")
+        XCTAssertTrue(isFocused(allBtn), "Expected focus to return to 所有评论 card after closing sheet")
+    }
+
+    @MainActor
+    func testAnimeDetailHeavyLists25961Scrolling() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        let readyDeadline = Date().addingTimeInterval(40)
+        while Date() < readyDeadline {
+            if app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists || app.buttons["首页"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        // Open anime 25961 (猫和老鼠（1965电视版）: 100 episodes + 190 related subjects)
+        app.open(URL(string: "anitv://anime/25961")!)
+
+        let playButton = app.buttons["detail_hero_play_button"].firstMatch
+        let episodesReadyMarker = app.descendants(matching: .any)["detail_episodes_ready"].firstMatch
+        let ep0 = app.buttons["detail_episode_card_0"].firstMatch
+        let ep10 = app.buttons["detail_episode_card_10"].firstMatch
+        let related0 = app.buttons["detail_related_card_0"].firstMatch
+
+        XCTAssertTrue(playButton.waitForExistence(timeout: 20), "Expected Hero play button on 25961")
+        XCTAssertTrue(episodesReadyMarker.waitForExistence(timeout: 20), "Expected episodes ready on 25961")
+        XCTAssertTrue(ep0.waitForExistence(timeout: 10), "Expected episode 0 on 25961")
+        XCTAssertTrue(related0.waitForExistence(timeout: 20), "Expected related subjects on 25961")
+
+        usleep(800_000)
+        XCTAssertTrue(isFocused(playButton), "Expected Hero play button to hold initial focus on 25961")
+
+        // Down -> Episode 0
+        remote.press(.down)
+        usleep(750_000)
+        XCTAssertTrue(isFocused(ep0), "Expected episode 0 card to gain focus on 25961")
+
+        // Rapidly scroll right 10 times through LazyHStack episodes
+        for _ in 0..<10 {
+            remote.press(.right)
+            usleep(220_000)
+        }
+        usleep(350_000)
+        XCTAssertTrue(ep10.waitForExistence(timeout: 5), "Expected LazyHStack to materialize episode 10 card")
+        XCTAssertTrue(isFocused(ep10), "Expected episode 10 card to hold focus after 10 right presses")
+
+        // Single UP from scrolled episode must return directly to Hero playButton
+        remote.press(.up)
+        usleep(750_000)
+        XCTAssertFalse(isFocused(ep10), "Expected UP from ep10 to leave episode list")
+        XCTAssertTrue(isFocused(playButton), "Expected single UP from ep10 to return to Hero playButton")
+
+        // Down back to episode list -> Down into 190-item 关联条目 -> scroll right 8 times
+        remote.press(.down)
+        usleep(750_000)
+        XCTAssertTrue(isFocused(ep10), "Expected returning down to resume on ep10")
+        remote.press(.down)
+        usleep(600_000)
+        for _ in 0..<8 {
+            remote.press(.right)
+            usleep(220_000)
+        }
+        usleep(500_000)
+        XCTAssertFalse(isFocused(playButton), "Expected focus to remain in 关联条目 shelf")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_25961_related.png")
+        )
+    }
+
     // MARK: - Navigation Helpers
 
     @MainActor
@@ -569,6 +888,7 @@ final class AniTVUITests: XCTestCase {
     @MainActor
     private func isFocused(_ element: XCUIElement) -> Bool {
         if element.hasFocus { return true }
+        if (element.value as? String) == "focused" { return true }
         return element.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).count > 0
     }
 

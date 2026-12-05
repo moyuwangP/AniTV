@@ -17,6 +17,8 @@ extension Color {
 // MARK: - 星星视图组件
 struct StarRatingView: View {
     let score: Double // 10分制
+    var starSize: CGFloat? = nil
+    var starSpacing: CGFloat = 4
     
     private var fiveStarScore: Double { Double(String(format: "%.1f", score))! / 2.0 }
     private var fullStars: Int { Int(fiveStarScore) }
@@ -28,7 +30,7 @@ struct StarRatingView: View {
     private var emptyStars: Int { 5 - fullStars - (hasHalfStar ? 1 : 0) }
     
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: starSpacing) {
             // 实心星
             ForEach(0..<fullStars, id: \.self) { _ in
                 Image(systemName: "star.fill")
@@ -42,7 +44,7 @@ struct StarRatingView: View {
                 Image(systemName: "star")
             }
         }
-        .font(.headline) // 星星大小
+        .font(starSize.map { .system(size: $0, weight: .semibold) } ?? .headline) // 星星大小
 //        .foregroundColor(.bangumiPurple)
     }
 }
