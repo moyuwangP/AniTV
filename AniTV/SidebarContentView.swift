@@ -512,24 +512,19 @@ private struct AnimeDetailScreen: View {
     @Namespace private var detailFocusScope
 
     var body: some View {
-        ZStack {
-            Color.black
-                .ignoresSafeArea()
-
-            AnimeDetailView(
-                bgmId: bgmId,
-                playerDismissRefreshToken: router.playerDismissRefreshToken,
-                openAnimeDetail: router.showAnimeDetail,
-                openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
-                    router.showEpisodePlayer(
-                        episodes: episodes,
-                        episodeID: episodeInfo.id,
-                        sessionTitle: sessionTitle,
-                        initialPlaybackPositionSeconds: initialPlaybackPositionSeconds
-                    )
-                }
-            )
-        }
+        AnimeDetailView(
+            bgmId: bgmId,
+            playerDismissRefreshToken: router.playerDismissRefreshToken,
+            openAnimeDetail: router.showAnimeDetail,
+            openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
+                router.showEpisodePlayer(
+                    episodes: episodes,
+                    episodeID: episodeInfo.id,
+                    sessionTitle: sessionTitle,
+                    initialPlaybackPositionSeconds: initialPlaybackPositionSeconds
+                )
+            }
+        )
         .focusScope(detailFocusScope)
         .focusSection()
         .toolbar(.hidden, for: .navigationBar)

@@ -1,6 +1,9 @@
 {
   "sourceLanguage" : "zh-Hans",
   "strings" : {
+    "" : {
+
+    },
     "· %@" : {
 
     },
@@ -54,6 +57,9 @@
 
     },
     "episodes_ready" : {
+
+    },
+    "focused" : {
 
     },
     "Home Debug" : {

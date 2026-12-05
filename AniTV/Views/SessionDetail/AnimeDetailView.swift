@@ -78,6 +78,7 @@ struct AnimeDetailView: View {
     @State private var verticalScrollPosition = ScrollPosition(edge: .top)
     @State private var stageFocusTask: Task<Void, Never>?
     @State private var hasAppearedOnce = false
+    @State private var isInitialContentReady = false
     @State private var didPerformInitialEpisodeScroll = false
     @State private var hasScrolledBelowEpisodes = false
     @State private var lastHeroFocusField: HeroFocusField = .playButton
@@ -163,76 +164,15 @@ struct AnimeDetailView: View {
 
     var body: some View {
         ZStack {
-            // Layer 1: GPU 缓存双层背景，切换阶段仅做纯 GPU opacity 过渡（零逐帧模糊重算）
-            GeometryReader { proxy in
-                ZStack {
-                    KFImage(backdropURL)
-                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
-                        .resizable()
-                        .placeholder {
-                            Color.gray.opacity(0.25)
-                        }
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .clipped()
-                        .overlay {
-                            LinearGradient(
-                                gradient: Gradient(colors: [
-                                    .black.opacity(0.84),
-                                    .black.opacity(0.42),
-                                    .clear
-                                ]),
-                                startPoint: .bottom,
-                                endPoint: .top
-                            )
-                            .opacity(stage == .hero ? 1 : 0.35)
-                            .animation(stageTransitionAnimation, value: stage)
-                        }
-
-                    KFImage(backdropURL)
-                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
-                        .resizable()
-                        .placeholder {
-                            Color.gray.opacity(0.25)
-                        }
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .scaleEffect(1.06)
-                        .blur(radius: 44)
-                        .clipped()
-                        .overlay {
-                            Color(white: 0.22)
-                                .opacity(0.62)
-                        }
-                        .id(backdropURL)
-                        .drawingGroup()
-                        .opacity(stage == .detail ? 1 : 0)
-                        .animation(stageTransitionAnimation, value: stage)
-                }
+            if isInitialContentReady {
+                detailContentView
+                    .transition(.opacity)
+            } else {
+                initialLoadingView
+                    .transition(.opacity)
             }
-            .ignoresSafeArea()
-
-            // Layer 2: 两段式独立舞台（常驻双舞台同步预览位置 + 非线性 spring 过渡 + UIKit ScrollView 焦点隔离）
-            GeometryReader { screenProxy in
-                let screenHeight = screenProxy.size.height
-                let heroHeight = max(840, screenHeight - 150)
-                let detailPeekOffsetY = max(0, screenHeight - 316)
-
-                ZStack(alignment: .top) {
-                    detailScrollView(screenWidth: screenProxy.size.width, screenHeight: screenHeight)
-                        .offset(y: stage == .detail ? 0 : detailPeekOffsetY)
-                        .animation(stageTransitionAnimation, value: stage)
-
-                    heroSection(height: heroHeight)
-                        .offset(y: stage == .hero ? 0 : -screenHeight)
-                        .opacity(stage == .hero ? 1 : 0)
-                        .animation(stageTransitionAnimation, value: stage)
-                        .disabled(stage != .hero)
-                        .allowsHitTesting(stage == .hero)
-                }
-            }
-            .ignoresSafeArea()
         }
+        .animation(.easeInOut(duration: 0.38), value: isInitialContentReady)
         .onAppear {
             AnimeDetailImageCache.configureIfNeeded()
             if !hasAppearedOnce {
@@ -240,8 +180,10 @@ struct AnimeDetailView: View {
                 stage = .hero
                 hasScrolledBelowEpisodes = false
                 verticalScrollPosition.scrollTo(y: 0)
-                focusedField = lastHeroFocusField
-            } else {
+                if isInitialContentReady {
+                    focusedField = lastHeroFocusField
+                }
+            } else if isInitialContentReady {
                 restoreFocusAfterReturn()
             }
         }
@@ -336,6 +278,91 @@ struct AnimeDetailView: View {
             }
         } message: {
             Text("当前条目还没有收藏状态，是否将其标记为在看？")
+        }
+    }
+
+    private var initialLoadingView: some View {
+        ProgressView()
+            .tint(.white)
+            .focusable()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .accessibilityIdentifier("detail_loading_indicator")
+    }
+
+    private var detailContentView: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            // Layer 1: GPU 缓存双层背景，切换阶段仅做纯 GPU opacity 过渡（零逐帧模糊重算）
+            GeometryReader { proxy in
+                ZStack {
+                    KFImage(backdropURL)
+                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
+                        .resizable()
+                        .placeholder {
+                            Color.gray.opacity(0.25)
+                        }
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .overlay {
+                            LinearGradient(
+                                gradient: Gradient(colors: [
+                                    .black.opacity(0.84),
+                                    .black.opacity(0.42),
+                                    .clear
+                                ]),
+                                startPoint: .bottom,
+                                endPoint: .top
+                            )
+                            .opacity(stage == .hero ? 1 : 0.35)
+                            .animation(stageTransitionAnimation, value: stage)
+                        }
+
+                    KFImage(backdropURL)
+                        .setProcessor(isBackdropTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
+                        .resizable()
+                        .placeholder {
+                            Color.gray.opacity(0.25)
+                        }
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .scaleEffect(1.06)
+                        .blur(radius: 44)
+                        .clipped()
+                        .overlay {
+                            Color(white: 0.22)
+                                .opacity(0.62)
+                        }
+                        .id(backdropURL)
+                        .drawingGroup()
+                        .opacity(stage == .detail ? 1 : 0)
+                        .animation(stageTransitionAnimation, value: stage)
+                }
+            }
+            .ignoresSafeArea()
+
+            // Layer 2: 两段式独立舞台（常驻双舞台同步预览位置 + 非线性 spring 过渡 + UIKit ScrollView 焦点隔离）
+            GeometryReader { screenProxy in
+                let screenHeight = screenProxy.size.height
+                let heroHeight = max(840, screenHeight - 150)
+                let detailPeekOffsetY = max(0, screenHeight - 316)
+
+                ZStack(alignment: .top) {
+                    detailScrollView(screenWidth: screenProxy.size.width, screenHeight: screenHeight)
+                        .offset(y: stage == .detail ? 0 : detailPeekOffsetY)
+                        .animation(stageTransitionAnimation, value: stage)
+
+                    heroSection(height: heroHeight)
+                        .offset(y: stage == .hero ? 0 : -screenHeight)
+                        .opacity(stage == .hero ? 1 : 0)
+                        .animation(stageTransitionAnimation, value: stage)
+                        .disabled(stage != .hero)
+                        .allowsHitTesting(stage == .hero)
+                }
+            }
+            .ignoresSafeArea()
         }
     }
 
@@ -1001,6 +1028,21 @@ struct AnimeDetailView: View {
         }
     }
 
+    private func scheduleInitialHeroFocusAfterReveal() {
+        stageFocusTask?.cancel()
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, stage == .hero else { return }
+            focusedField = lastHeroFocusField
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+            focusedField = lastHeroFocusField
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, stage == .hero, focusedField == nil else { return }
+            focusedField = lastHeroFocusField
+        }
+    }
+
     private func restoreFocusAfterReturn() {
         stageFocusTask?.cancel()
         stageFocusTask = Task { @MainActor in
@@ -1297,11 +1339,47 @@ struct AnimeDetailView: View {
             print("Failed to load current profile: \(error)")
         }
 
+        let bgmUserID = (authenticatedProfile?.isAuthenticated == true)
+            ? authenticatedProfile?.effectiveBgmUserID
+            : nil
+
         await MainActor.run {
             if episodes.isEmpty {
                 isEpisodesLoading = true
             }
         }
+
+        // 非阻塞背景图与标题 Logo 并发预取（优先命中本地缓存，不阻塞首屏门控）
+        Task {
+            let tmdbRepo = TMDBRepository()
+            async let backdropTask = tmdbRepo.getBackdrop(subjectId: bgmId)
+            async let entryTask = TmdbSubjectMapManager.shared.lookup(subjectId: bgmId)
+            let (backdrop, entry) = await (backdropTask, entryTask)
+            await MainActor.run {
+                self.mapEntry = entry
+                if !backdrop.isEmpty {
+                    self.backdropURL = URL(string: backdrop)
+                }
+            }
+        }
+
+        // 1. 核心数据：条目详情
+        let subjectTask = Task {
+            do {
+                let detail = try await bgmRepo.getSubject(subjectID: bgmId)
+                await MainActor.run {
+                    subject = detail
+                    if backdropURL == nil, let large = detail.images?.large {
+                        backdropURL = URL(string: large)
+                    }
+                    rebuildSubjectCaches()
+                }
+            } catch {
+                print("Failed to load subject detail: \(error)")
+            }
+        }
+
+        // 2. 核心数据：剧集列表（及登录态下的本地续播进度、非阻塞剧照拉取）
         let episodesTask = Task {
             do {
                 let response = try await bgmRepo.getEpisodes(id: bgmId)
@@ -1316,7 +1394,25 @@ struct AnimeDetailView: View {
                         episodes: response.data,
                         database: database
                     )
-                    self.episodeStills = stills
+                    await MainActor.run {
+                        self.episodeStills = stills
+                    }
+                }
+                if let bgmUserID {
+                    do {
+                        let localStates = try await AniTVDatabase.localEpisodeWatchStates(
+                            bgmUserID: bgmUserID,
+                            episodeIDs: response.data.map(\.id),
+                            in: database
+                        )
+                        await MainActor.run {
+                            localResumeSecondsByEpisodeID = Dictionary(
+                                uniqueKeysWithValues: localStates.map { ($0.episodeID, $0.playheadSeconds) }
+                            )
+                        }
+                    } catch {
+                        print("Failed to load local episode watch states: \(error)")
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -1326,7 +1422,49 @@ struct AnimeDetailView: View {
             }
         }
 
-        // 四个次级栏目各自独立并发加载并立即渲染，避免任一慢请求拖累其他栏目
+        // 3 & 4. 核心数据（仅登录用户强依赖）：条目收藏状态 + 分集观看状态
+        var userCollectionTask: Task<Void, Never>? = nil
+        var userEpisodesTask: Task<Void, Never>? = nil
+
+        if bgmUserID != nil {
+            userCollectionTask = Task {
+                do {
+                    let collection = try await bgmRepo.currentUserCollection(subjectID: bgmId)
+                    await MainActor.run {
+                        subjectCollectionType = collection?.type
+                        didLoadSubjectCollectionState = true
+                    }
+                } catch {
+                    print("Failed to load user subject collection: \(error)")
+                    await MainActor.run {
+                        subjectCollectionType = nil
+                        didLoadSubjectCollectionState = true
+                    }
+                }
+            }
+
+            userEpisodesTask = Task {
+                do {
+                    let collections = try await bgmRepo.fetchUserEpisodeCollections(subjectID: bgmId)
+                    await MainActor.run {
+                        userEpisodeCollectionTypesByEpisodeID = Dictionary(
+                            uniqueKeysWithValues: collections.map { ($0.episode.id, $0.type) }
+                        )
+                    }
+                } catch {
+                    print("Failed to load user episode collections: \(error)")
+                }
+            }
+        } else {
+            await MainActor.run {
+                subjectCollectionType = nil
+                didLoadSubjectCollectionState = false
+                userEpisodeCollectionTypesByEpisodeID = [:]
+                localResumeSecondsByEpisodeID = [:]
+            }
+        }
+
+        // 四个次级栏目各自独立并发加载，不阻塞首屏门控
         Task {
             guard let fetchedRelated = try? await bgmRepo.getRelatedSubjects(subjectID: bgmId) else { return }
             let prepared = AnimeDetailMetadataBuilder.prepareRelatedSubjects(fetchedRelated)
@@ -1365,62 +1503,24 @@ struct AnimeDetailView: View {
             }
         }
 
-        do {
-            let detail = try await bgmRepo.getSubject(subjectID: bgmId)
-            await MainActor.run {
-                subject = detail
-                if let large = detail.images?.large {
-                    backdropURL = URL(string: large)
-                }
-                rebuildSubjectCaches()
-            }
-
-            let tmdbRepo = TMDBRepository()
-            let backdrop = await tmdbRepo.getBackdrop(subjectId: bgmId)
-            let entry = await TmdbSubjectMapManager.shared.lookup(subjectId: bgmId)
-            await MainActor.run {
-                self.mapEntry = entry
-                if !backdrop.isEmpty {
-                    backdropURL = URL(string: backdrop)
-                }
-            }
-        } catch {
-            print("Failed to load subject detail: \(error)")
-        }
-
+        await subjectTask.value
         await episodesTask.value
-
-        if let profile = authenticatedProfile,
-           profile.isAuthenticated,
-           let bgmUserID = profile.effectiveBgmUserID {
-            await refreshBangumiCollectionStates()
-
-            do {
-                let localStates = try await AniTVDatabase.localEpisodeWatchStates(
-                    bgmUserID: bgmUserID,
-                    episodeIDs: episodes.map(\.id),
-                    in: database
-                )
-                await MainActor.run {
-                    localResumeSecondsByEpisodeID = Dictionary(
-                        uniqueKeysWithValues: localStates.map { ($0.episodeID, $0.playheadSeconds) }
-                    )
-                    rebuildWatchCaches()
-                }
-            } catch {
-                print("Failed to load local episode watch states: \(error)")
-            }
-        } else {
-            await MainActor.run {
-                subjectCollectionType = nil
-                didLoadSubjectCollectionState = false
-                userEpisodeCollectionTypesByEpisodeID = [:]
-                localResumeSecondsByEpisodeID = [:]
-                rebuildWatchCaches()
-            }
+        if let userCollectionTask {
+            await userCollectionTask.value
+        }
+        if let userEpisodesTask {
+            await userEpisodesTask.value
         }
 
         await MainActor.run {
+            rebuildWatchCaches()
+            rebuildSubjectCaches()
+            if !isInitialContentReady {
+                withAnimation(.easeInOut(duration: 0.38)) {
+                    isInitialContentReady = true
+                }
+                scheduleInitialHeroFocusAfterReveal()
+            }
             if shouldPromptMarkWatchingAfterPlayerExit,
                currentProfile?.isAuthenticated == true,
                didLoadSubjectCollectionState,
