@@ -596,6 +596,7 @@ struct AnimePlayerContainerView: View {
                 mediaResolver.cancelResolve()
             }
             LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+            LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
             lastPlaybackPosition = nil
             player.pause()
             player.replaceCurrentItem(with: nil)
@@ -680,6 +681,8 @@ struct AnimePlayerContainerView: View {
         statusObservation?.invalidate()
         statusObservation = nil
         mediaResolver.cancelResolve()
+        LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+        LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
         player.replaceCurrentItem(with: nil)
         sourcePanelModel.clearPendingSelection()
     }
@@ -771,6 +774,7 @@ struct AnimePlayerContainerView: View {
             let playerItem: AVPlayerItem
             if let directURL = resource.directPlayURL {
                 LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+                LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
                 currentPlaybackURL = directURL.absoluteString
                 print("🎬 本地媒体源直连播放 URL: \(directURL)")
                 if resource.directHeaders.isEmpty {
@@ -816,9 +820,29 @@ struct AnimePlayerContainerView: View {
 
                 currentPlaybackURL = link.m3u8Url
                 let prepared = await LocalHlsPlaybackPreparer.shared.prepare(url: link.m3u8Url, headers: link.headers)
-                guard !Task.isCancelled, attemptID == activePlaybackAttemptID else { return }
-                print("🎬 播放目标 URL: \(prepared.playUrl)")
-                playerItem = AVPlayerItem(url: prepared.playUrl)
+                guard !Task.isCancelled, attemptID == activePlaybackAttemptID else {
+                    LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+                    LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
+                    return
+                }
+                let finalPlayUrl: URL
+                if prepared.session != nil {
+                    LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
+                    finalPlayUrl = prepared.playUrl
+                } else {
+                    let rangePrepared = await LocalMediaRangePlaybackPreparer.shared.prepare(
+                        url: prepared.playUrl.absoluteString,
+                        headers: link.headers,
+                        cookieString: link.cookieString
+                    )
+                    guard !Task.isCancelled, attemptID == activePlaybackAttemptID else {
+                        LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
+                        return
+                    }
+                    finalPlayUrl = rangePrepared.playUrl
+                }
+                print("🎬 播放目标 URL: \(finalPlayUrl)")
+                playerItem = AVPlayerItem(url: finalPlayUrl)
             }
             guard !Task.isCancelled, attemptID == activePlaybackAttemptID else { return }
             playerItem.externalMetadata = createMetadata()
@@ -1405,6 +1429,7 @@ struct AnimePlayerContainerView: View {
     private func cleanup() {
         print("🧹 Cleaning up AnimePlayerContainerView...")
         LocalHlsPlaybackPreparer.shared.stopCurrentSession()
+        LocalMediaRangePlaybackPreparer.shared.stopCurrentSession()
         timeControlStatusObservation?.invalidate()
         timeControlStatusObservation = nil
 
