@@ -41,6 +41,7 @@ struct EpisodeDetailView: View {
     @State private var lastHeroFocusField: HeroFocusField = .playButton
     @State private var lastDetailFocusTarget: DetailFocusTarget?
     @State private var isCommentsTitleLifted = false
+    @State private var hasScrolledBelowTopShelf = false
 
     @FocusState private var focusedHeroField: HeroFocusField?
     @FocusState private var focusedCommentID: CommentShelfItemID?
@@ -240,6 +241,7 @@ struct EpisodeDetailView: View {
             if !hasAppearedOnce {
                 hasAppearedOnce = true
                 stage = .hero
+                hasScrolledBelowTopShelf = false
                 verticalScrollPosition.scrollTo(y: 0)
                 scheduleHeroFocus()
             } else {
@@ -257,6 +259,7 @@ struct EpisodeDetailView: View {
         }
         .onChange(of: isFooterFocused) { _, isFocused in
             if isFocused {
+                hasScrolledBelowTopShelf = !comments.isEmpty
                 lastDetailFocusTarget = .footer
                 isCommentsTitleLifted = false
             }
@@ -443,9 +446,16 @@ struct EpisodeDetailView: View {
                 }
             }
             .frame(minHeight: screenHeight, alignment: .top)
-            .background(EpisodeVerticalScrollInteractionBridge(isEnabled: stage == .detail))
+            .background(VerticalScrollViewInteractionBridge(isEnabled: stage == .detail))
         }
         .scrollPosition($verticalScrollPosition)
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.contentOffset.y
+        } action: { _, newOffsetY in
+            if stage == .detail, !hasScrolledBelowTopShelf, newOffsetY > 0.5 {
+                verticalScrollPosition.scrollTo(y: 0)
+            }
+        }
         .focusScope(detailFocusNamespace)
     }
 
@@ -515,7 +525,13 @@ struct EpisodeDetailView: View {
             .padding(.bottom, 26)
             .onChange(of: focusedCommentID) { _, newID in
                 if let newID {
+                    hasScrolledBelowTopShelf = false
                     lastDetailFocusTarget = .comment(newID)
+                    if stage == .detail {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.90)) {
+                            verticalScrollPosition.scrollTo(y: 0)
+                        }
+                    }
                 }
                 let shouldLift = (newID != nil && newID == firstCommentFocusID)
                 if isCommentsTitleLifted != shouldLift {
@@ -592,6 +608,7 @@ struct EpisodeDetailView: View {
     private func enterDetailStage() {
         guard stage == .hero, hasLowerDetailContent else { return }
         stageFocusTask?.cancel()
+        hasScrolledBelowTopShelf = false
         if let currentField = focusedHeroField {
             lastHeroFocusField = currentField
         }
@@ -610,6 +627,9 @@ struct EpisodeDetailView: View {
                 if !isAnyDetailItemFocused {
                     focusTopmostDetailItem()
                 }
+                if !hasScrolledBelowTopShelf {
+                    verticalScrollPosition.scrollTo(y: 0)
+                }
             }
         }
     }
@@ -617,6 +637,7 @@ struct EpisodeDetailView: View {
     private func returnToHeroStage() {
         guard stage == .detail else { return }
         stageFocusTask?.cancel()
+        hasScrolledBelowTopShelf = false
         isCommentsTitleLifted = false
         verticalScrollPosition.scrollTo(y: 0)
         focusedCommentID = nil
@@ -656,10 +677,18 @@ struct EpisodeDetailView: View {
             case .detail:
                 switch lastDetailFocusTarget {
                 case .comment(let id) where !comments.isEmpty:
+                    hasScrolledBelowTopShelf = false
+                    verticalScrollPosition.scrollTo(y: 0)
                     focusedCommentID = id
                 case .footer where !cachedInfoItems.isEmpty:
+                    if comments.isEmpty {
+                        hasScrolledBelowTopShelf = false
+                        verticalScrollPosition.scrollTo(y: 0)
+                    }
                     isFooterFocused = true
                 default:
+                    hasScrolledBelowTopShelf = false
+                    verticalScrollPosition.scrollTo(y: 0)
                     focusTopmostDetailItem()
                 }
             }
@@ -828,65 +857,5 @@ struct EpisodeDetailView: View {
         } catch {
             print("[EpisodeDetailView] Failed to update episode watch status: \(error)")
         }
-    }
-}
-
-private struct EpisodeVerticalScrollInteractionBridge: UIViewRepresentable {
-    let isEnabled: Bool
-
-    func makeUIView(context: Context) -> EpisodeInteractionBridgeView {
-        let view = EpisodeInteractionBridgeView()
-        view.isHidden = false
-        view.isUserInteractionEnabled = false
-        view.backgroundColor = .clear
-        view.isInteractionEnabledForScrollView = isEnabled
-        return view
-    }
-
-    func updateUIView(_ uiView: EpisodeInteractionBridgeView, context: Context) {
-        uiView.isInteractionEnabledForScrollView = isEnabled
-        uiView.applyInteractionState()
-    }
-}
-
-private final class EpisodeInteractionBridgeView: UIView {
-    var isInteractionEnabledForScrollView: Bool = true {
-        didSet { applyInteractionState() }
-    }
-
-    override func didMoveToSuperview() {
-        super.didMoveToSuperview()
-        applyInteractionState()
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        applyInteractionState()
-    }
-
-    func applyInteractionState() {
-        if let scrollView = enclosingScrollView {
-            if scrollView.isUserInteractionEnabled != isInteractionEnabledForScrollView {
-                scrollView.isUserInteractionEnabled = isInteractionEnabledForScrollView
-            }
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let scrollView = self.enclosingScrollView else { return }
-                if scrollView.isUserInteractionEnabled != self.isInteractionEnabledForScrollView {
-                    scrollView.isUserInteractionEnabled = self.isInteractionEnabledForScrollView
-                }
-            }
-        }
-    }
-
-    private var enclosingScrollView: UIScrollView? {
-        var current = superview
-        while let view = current {
-            if let scrollView = view as? UIScrollView {
-                return scrollView
-            }
-            current = view.superview
-        }
-        return nil
     }
 }
