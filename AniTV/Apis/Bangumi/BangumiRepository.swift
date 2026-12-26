@@ -926,6 +926,28 @@ struct BangumiRepository {
         )
     }
 
+    /// 获取单集详情（登录态下内嵌 collection.status）
+    /// GET https://next.bgm.tv/p1/episodes/{episodeID}
+    func getEpisode(episodeID: Int) async throws -> BgmP1EpisodeDTO {
+        try await client.request(
+            BgmP1EpisodeDTO.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/episodes/\(episodeID)"),
+            headers: await optionalAuthHeaders()
+        )
+    }
+
+    /// 获取单集吐槽箱（p1 直接返回数组）
+    /// GET https://next.bgm.tv/p1/episodes/{episodeID}/comments
+    func getEpisodeComments(episodeID: Int) async throws -> [BgmEpisodeCommentDTO] {
+        try await client.request(
+            [BgmEpisodeCommentDTO].self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/episodes/\(episodeID)/comments"),
+            headers: await optionalAuthHeaders()
+        )
+    }
+
     func fetchLargeImages(subjectIDs: [Int]) async throws -> [Int: String] {
         guard !subjectIDs.isEmpty else { return [:] }
 

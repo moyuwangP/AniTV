@@ -12,7 +12,22 @@ import SwiftUI
 enum AppRoute: Hashable {
     case animeDetail(Int)
     case characterDetail(Int)
+    case episodeDetail(EpisodeDetailRoute)
     case episodePlayer(EpisodePlayerRoute)
+}
+
+struct EpisodeDetailRoute: Hashable {
+    let episodes: [BgmEpisodeInfo]
+    let episodeID: Int
+    let sessionTitle: String
+    let heroCategoryLine: String
+    let stillURL: URL?
+    let subjectBackdropURL: URL?
+    let bgmPosterURL: URL?
+    let inheritedInfoItems: [DetailInfoRowItem]
+    let isInitiallyWatched: Bool
+    let initialLocalResumeSeconds: Int
+    let subjectCollectionType: Int?
 }
 
 struct EpisodePlayerRoute: Hashable {
@@ -29,6 +44,7 @@ final class AppRouter: ObservableObject {
     @Published var isSidebarRevealLocked: Bool = false
     @Published var path: [AppRoute] = []
     @Published var playerDismissRefreshToken = 0
+    @Published var detailStateRefreshToken = 0
 
     func showAnimeDetail(_ bgmId: Int) {
         path.append(.animeDetail(bgmId))
@@ -36,6 +52,10 @@ final class AppRouter: ObservableObject {
 
     func showCharacterDetail(_ characterID: Int) {
         path.append(.characterDetail(characterID))
+    }
+
+    func showEpisodeDetail(_ route: EpisodeDetailRoute) {
+        path.append(.episodeDetail(route))
     }
 
     func showEpisodePlayer(
@@ -60,6 +80,10 @@ final class AppRouter: ObservableObject {
 
     func notifyPlayerDismissed() {
         playerDismissRefreshToken += 1
+    }
+
+    func notifyDetailStateChanged() {
+        detailStateRefreshToken += 1
     }
 }
 

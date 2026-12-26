@@ -14,8 +14,10 @@ struct AnimeDetailView: View {
     let bgmId: Int
     let openAnimeDetail: (Int) -> Void
     let openCharacterDetail: (Int) -> Void
+    let openEpisodeDetail: (EpisodeDetailRoute) -> Void
     let openEpisodePlayer: ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void
     let playerDismissRefreshToken: Int
+    let detailStateRefreshToken: Int
 
     @Dependency(\.defaultDatabase) private var database
     @State private var showingFullInfo = false
@@ -167,14 +169,18 @@ struct AnimeDetailView: View {
     init(
         bgmId: Int,
         playerDismissRefreshToken: Int = 0,
+        detailStateRefreshToken: Int = 0,
         openAnimeDetail: @escaping (Int) -> Void = { _ in },
         openCharacterDetail: @escaping (Int) -> Void = { _ in },
+        openEpisodeDetail: @escaping (EpisodeDetailRoute) -> Void = { _ in },
         openEpisodePlayer: @escaping ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void = { _, _, _, _ in }
     ) {
         self.bgmId = bgmId
         self.playerDismissRefreshToken = playerDismissRefreshToken
+        self.detailStateRefreshToken = detailStateRefreshToken
         self.openAnimeDetail = openAnimeDetail
         self.openCharacterDetail = openCharacterDetail
+        self.openEpisodeDetail = openEpisodeDetail
         self.openEpisodePlayer = openEpisodePlayer
     }
 
@@ -222,6 +228,10 @@ struct AnimeDetailView: View {
         .onChange(of: playerDismissRefreshToken) { _, refreshToken in
             guard refreshToken > 0 else { return }
             shouldPromptMarkWatchingAfterPlayerExit = true
+            detailRefreshToken += 1
+        }
+        .onChange(of: detailStateRefreshToken) { _, refreshToken in
+            guard refreshToken > 0 else { return }
             detailRefreshToken += 1
         }
         .task(id: detailRefreshToken) {
@@ -682,6 +692,9 @@ struct AnimeDetailView: View {
                                     precomputedAirdate: text?.airdate,
                                     accessibilityID: "detail_episode_card_\(index)",
                                     onMoveUp: returnToHeroStage,
+                                    onOpenDetail: {
+                                        handleEpisodeDetailOpen(episode)
+                                    },
                                     onOpenPlayer: {
                                         handleEpisodeCardTap(episode)
                                     },
@@ -1649,6 +1662,23 @@ struct AnimeDetailView: View {
         Task {
             await openEpisodeFromEpisodeCard(episode)
         }
+    }
+
+    private func handleEpisodeDetailOpen(_ episode: BgmEpisodeInfo) {
+        let route = EpisodeDetailRoute(
+            episodes: episodes,
+            episodeID: episode.id,
+            sessionTitle: displayName,
+            heroCategoryLine: cachedHeroCategoryLine,
+            stillURL: episodeStills[episode.id],
+            subjectBackdropURL: isBackdropTMDB ? backdropURL : nil,
+            bgmPosterURL: subject?.images.flatMap { URL(string: $0.large) },
+            inheritedInfoItems: EpisodeDetailMetadataBuilder.inheritedSubjectInfoItems(from: cachedInfoItems),
+            isInitiallyWatched: cachedWatchedEpisodeIDs.contains(episode.id),
+            initialLocalResumeSeconds: localResumeSecondsByEpisodeID[episode.id] ?? 0,
+            subjectCollectionType: subjectCollectionType
+        )
+        openEpisodeDetail(route)
     }
 
     private func handleEpisodeWatchToggle(_ episode: BgmEpisodeInfo) {

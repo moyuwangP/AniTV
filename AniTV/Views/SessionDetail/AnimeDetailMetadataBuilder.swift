@@ -8,7 +8,7 @@
 import CoreGraphics
 import Foundation
 
-nonisolated struct DetailInfoRowItem: Equatable, Identifiable, Sendable {
+nonisolated struct DetailInfoRowItem: Equatable, Hashable, Identifiable, Sendable {
     let id: String
     let title: String
     let value: String

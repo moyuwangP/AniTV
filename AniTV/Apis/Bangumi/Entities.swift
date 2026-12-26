@@ -1919,6 +1919,8 @@ nonisolated struct BgmCharacterCommentDTO: Codable, Identifiable, Sendable {
     }
 }
 
+typealias BgmEpisodeCommentDTO = BgmCharacterCommentDTO
+
 // MARK: - Bangumi p1 Subject / Episode / Search / Collection Wire DTOs
 
 nonisolated enum BgmP1ValueParser {

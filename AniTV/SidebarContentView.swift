@@ -173,6 +173,9 @@ struct SidebarContentView: View {
                 case .characterDetail(let characterID):
                     CharacterDetailScreen(characterID: characterID)
                         .environmentObject(router)
+                case .episodeDetail(let route):
+                    EpisodeDetailScreen(route: route)
+                        .environmentObject(router)
                 case .episodePlayer(let route):
                     AnimeEpisodePlayerScreen(
                         episodes: route.episodes,
@@ -518,8 +521,10 @@ private struct AnimeDetailScreen: View {
         AnimeDetailView(
             bgmId: bgmId,
             playerDismissRefreshToken: router.playerDismissRefreshToken,
+            detailStateRefreshToken: router.detailStateRefreshToken,
             openAnimeDetail: router.showAnimeDetail,
             openCharacterDetail: router.showCharacterDetail,
+            openEpisodeDetail: router.showEpisodeDetail,
             openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
                 router.showEpisodePlayer(
                     episodes: episodes,
@@ -552,6 +557,35 @@ private struct CharacterDetailScreen: View {
             openCharacterDetail: router.showCharacterDetail
         )
         .focusScope(characterFocusScope)
+        .focusSection()
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .onExitCommand {
+            router.pop()
+        }
+    }
+}
+
+private struct EpisodeDetailScreen: View {
+    @EnvironmentObject private var router: AppRouter
+    let route: EpisodeDetailRoute
+    @Namespace private var episodeDetailFocusScope
+
+    var body: some View {
+        EpisodeDetailView(
+            route: route,
+            playerDismissRefreshToken: router.playerDismissRefreshToken,
+            onWatchStateChanged: router.notifyDetailStateChanged,
+            openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
+                router.showEpisodePlayer(
+                    episodes: episodes,
+                    episodeID: episodeInfo.id,
+                    sessionTitle: sessionTitle,
+                    initialPlaybackPositionSeconds: initialPlaybackPositionSeconds
+                )
+            }
+        )
+        .focusScope(episodeDetailFocusScope)
         .focusSection()
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)

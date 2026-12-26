@@ -20,6 +20,7 @@ struct EpisodeCardView: View {
     var precomputedAirdate: String? = nil
     var accessibilityID: String? = nil
     var onMoveUp: (() -> Void)? = nil
+    var onOpenDetail: (() -> Void)? = nil
     let onOpenPlayer: () -> Void
     let onToggleWatched: () -> Void
 
@@ -104,6 +105,9 @@ struct EpisodeCardView: View {
                 }
             }
             .contextMenu {
+                if let onOpenDetail {
+                    Button("前往单集", action: onOpenDetail)
+                }
                 Button(isWatched ? "撤销观看状态" : "标记为已观看", action: onToggleWatched)
             }
 
