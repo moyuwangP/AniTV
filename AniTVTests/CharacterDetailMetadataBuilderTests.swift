@@ -423,4 +423,38 @@ final class CharacterDetailMetadataBuilderTests: XCTestCase {
         XCTAssertEqual(truncated.suffixText, "更多")
         XCTAssertLessThan(truncated.bodyText.count, longSummary.count)
     }
+
+    func testTrailingFocusGuideWidthForShortAndFullShelves() {
+        // Character 20134 on 1920pt tvOS (availableWidth = 1760): 主角(1), 配角(3), 客串(2), 关联角色(7)
+        XCTAssertEqual(
+            CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+                itemCount: 1, itemWidth: 258, spacing: 40, availableWidth: 1760
+            ),
+            1502
+        )
+        XCTAssertEqual(
+            CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+                itemCount: 3, itemWidth: 258, spacing: 40, availableWidth: 1760
+            ),
+            906
+        )
+        XCTAssertEqual(
+            CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+                itemCount: 2, itemWidth: 258, spacing: 40, availableWidth: 1760
+            ),
+            1204
+        )
+        XCTAssertEqual(
+            CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+                itemCount: 7, itemWidth: 224, spacing: 50, availableWidth: 1760
+            ),
+            0
+        )
+        XCTAssertEqual(
+            CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+                itemCount: 0, itemWidth: 258, spacing: 40, availableWidth: 1760
+            ),
+            0
+        )
+    }
 }

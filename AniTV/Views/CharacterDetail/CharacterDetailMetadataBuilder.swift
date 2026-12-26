@@ -261,4 +261,16 @@ nonisolated enum CharacterDetailMetadataBuilder {
 
         return max(1, lineCount)
     }
+
+    /// 计算横向栏目末尾需要补齐的不可见聚焦引导宽度（仅在内容总宽小于视口可用宽度时 > 0）。
+    static func trailingFocusGuideWidth(
+        itemCount: Int,
+        itemWidth: CGFloat,
+        spacing: CGFloat,
+        availableWidth: CGFloat
+    ) -> CGFloat {
+        guard itemCount > 0, availableWidth > 0 else { return 0 }
+        let contentWidth = CGFloat(itemCount) * itemWidth + CGFloat(max(0, itemCount - 1)) * spacing
+        return max(0, floor(availableWidth - contentWidth))
+    }
 }

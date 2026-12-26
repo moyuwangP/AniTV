@@ -95,6 +95,24 @@ nonisolated enum AnimeDetailMetadataBuilder {
         return parts.joined(separator: " · ")
     }
 
+    /// 是否展示详情页「剧集列表」栏目（仅 1 集的条目不展示）。
+    static func shouldDisplayEpisodesSection(
+        subject: SubjectDetailDTO?,
+        episodes: [BgmEpisodeInfo],
+        isEpisodesLoading: Bool
+    ) -> Bool {
+        if episodes.count == 1 {
+            return false
+        }
+        if isEpisodesLoading && episodes.isEmpty {
+            let declaredCount = subject?.totalEpisodes ?? subject?.eps ?? 0
+            if declaredCount == 1 {
+                return false
+            }
+        }
+        return isEpisodesLoading || !episodes.isEmpty
+    }
+
     /// 当存在最近 7 天内已播出的正片集数时，展示「新剧集」徽章。
     static func hasNewEpisodeBadge(
         episodes: [BgmEpisodeInfo],

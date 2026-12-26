@@ -509,11 +509,63 @@ private struct DetailAllCommentRowView: View {
     }
 }
 
+// MARK: - 完整简介弹窗（参考角色详情页，无关闭按钮，支持长文本滚动）
+
+struct DetailFullInfoSheetView: View {
+    let title: String
+    let subtitle: String?
+    let bodyText: String
+    let onClose: () -> Void
+
+    @FocusState private var focusedArea: ReaderSheetFocus?
+    @Namespace private var sheetFocusScope
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.title.bold())
+
+                if let subtitle, !subtitle.isEmpty, subtitle != title {
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            CharacterScrollableReaderBox(
+                focusBinding: $focusedArea,
+                focusScope: sheetFocusScope,
+                showsFocusHighlight: false,
+                onReachBottom: nil
+            ) {
+                Text(bodyText)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(60)
+        .focusScope(sheetFocusScope)
+        .onAppear {
+            Task { @MainActor in
+                await Task.yield()
+                if focusedArea == nil {
+                    focusedArea = .content
+                }
+            }
+        }
+        .onExitCommand {
+            onClose()
+        }
+    }
+}
+
 // MARK: - 底部深色信息与标签区
 
 struct DetailFooterInfoTagsView: View {
     let infoItems: [DetailInfoRowItem]
     let tagGroups: [DetailTagGroupItem]
+    var availableWidth: CGFloat = 1800
 
     private enum FooterColumn: Hashable {
         case info
@@ -521,6 +573,10 @@ struct DetailFooterInfoTagsView: View {
     }
 
     @FocusState private var focusedColumn: FooterColumn?
+
+    private var columnWidth: CGFloat {
+        floor(max(900, availableWidth) / 3)
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 40) {
@@ -530,7 +586,7 @@ struct DetailFooterInfoTagsView: View {
                     rows: infoItems.map { ($0.id, $0.title, $0.value) },
                     column: .info
                 )
-                .frame(width: 600, alignment: .leading)
+                .frame(width: columnWidth, alignment: .leading)
             }
 
             if !tagGroups.isEmpty {
@@ -539,7 +595,7 @@ struct DetailFooterInfoTagsView: View {
                     rows: tagGroups.map { ($0.id, $0.title, $0.value) },
                     column: .tags
                 )
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(width: columnWidth, alignment: .leading)
             }
         }
         .padding(.horizontal, 60)

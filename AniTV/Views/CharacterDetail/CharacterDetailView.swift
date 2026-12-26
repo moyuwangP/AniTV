@@ -199,12 +199,13 @@ struct CharacterDetailView: View {
                         CharacterAppearanceShelfView(
                             section: section,
                             focusedAppearanceID: $focusedAppearanceID,
+                            availableWidth: max(960, screenProxy.size.width - 160),
                             onSelectAnime: openAnimeDetail
                         )
                     }
 
                     if !cachedRelations.isEmpty {
-                        relationsSectionView
+                        relationsSectionView(availableWidth: max(960, screenProxy.size.width - 160))
                     }
 
                     if !cachedComments.isEmpty {
@@ -227,8 +228,15 @@ struct CharacterDetailView: View {
         .ignoresSafeArea()
     }
 
-    private var relationsSectionView: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func relationsSectionView(availableWidth: CGFloat) -> some View {
+        let trailingGuideWidth = CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+            itemCount: cachedRelations.count,
+            itemWidth: 224,
+            spacing: 50,
+            availableWidth: availableWidth
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
             Text("关联角色")
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.primary)
@@ -238,9 +246,9 @@ struct CharacterDetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 50) {
-                    ForEach(cachedRelations, id: \.uniqueKey) { relation in
+                    ForEach(Array(cachedRelations.enumerated()), id: \.element.uniqueKey) { index, relation in
                         let isSpoilerHidden = relation.spoiler && !revealedSpoilerRelationKeys.contains(relation.uniqueKey)
-                        DetailCircularPersonCardView(
+                        let card = DetailCircularPersonCardView(
                             imageURL: relation.character.images?.preferredURL,
                             primaryText: relation.character.displayName,
                             secondaryText: relation.relation.cn.isEmpty ? nil : relation.relation.cn,
@@ -256,8 +264,20 @@ struct CharacterDetailView: View {
                                 }
                             }
                         )
-                        .id(relation.uniqueKey)
                         .focused($focusedRelationKey, equals: relation.uniqueKey)
+
+                        if index == cachedRelations.count - 1 && trailingGuideWidth > 0 {
+                            HStack(alignment: .top, spacing: 0) {
+                                card
+                                Color.clear
+                                    .frame(width: trailingGuideWidth, height: 224)
+                            }
+                            .focusSection()
+                            .id(relation.uniqueKey)
+                        } else {
+                            card
+                                .id(relation.uniqueKey)
+                        }
                     }
                 }
                 .padding(.top, 22)
@@ -286,7 +306,7 @@ struct CharacterDetailView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text("角色吐槽")
+                Text("吐槽箱")
                     .font(.system(size: 32, weight: .bold))
                     .foregroundStyle(.primary)
 
@@ -302,7 +322,7 @@ struct CharacterDetailView: View {
 
             HStack(alignment: .top, spacing: 44) {
                 ForEach(Array(layout.displayedComments.enumerated()), id: \.element.id) { index, item in
-                    CharacterCommentCardView(
+                    let card = CharacterCommentCardView(
                         comment: item,
                         cardWidth: layout.commentCardWidth,
                         cardHeight: 230,
@@ -311,6 +331,17 @@ struct CharacterDetailView: View {
                         selectedCommentForSheet = item
                     }
                     .focused($focusedCommentID, equals: .comment(item.id))
+
+                    if !layout.showsAllCommentsCard && index == layout.displayedComments.count - 1 {
+                        HStack(alignment: .top, spacing: 0) {
+                            card
+                            Color.clear
+                                .frame(maxWidth: .infinity, minHeight: 230, maxHeight: 230)
+                        }
+                        .focusSection()
+                    } else {
+                        card
+                    }
                 }
 
                 if layout.showsAllCommentsCard {
@@ -321,8 +352,6 @@ struct CharacterDetailView: View {
                         showingAllCommentsSheet = true
                     }
                     .focused($focusedCommentID, equals: .allComments)
-                } else {
-                    Spacer(minLength: 0)
                 }
             }
             .padding(.horizontal, 80)
@@ -547,6 +576,7 @@ struct CharacterDetailView: View {
 private struct CharacterAppearanceShelfView: View {
     let section: CharacterAppearanceSection
     let focusedAppearanceID: FocusState<String?>.Binding
+    var availableWidth: CGFloat = 1760
     let onSelectAnime: (Int) -> Void
 
     @State private var scrolledItemID: String?
@@ -555,6 +585,15 @@ private struct CharacterAppearanceShelfView: View {
 
     private var orderedIDs: [String] {
         section.items.map(\.id)
+    }
+
+    private var trailingGuideWidth: CGFloat {
+        CharacterDetailMetadataBuilder.trailingFocusGuideWidth(
+            itemCount: section.items.count,
+            itemWidth: 258,
+            spacing: 40,
+            availableWidth: availableWidth
+        )
     }
 
     var body: some View {
@@ -569,15 +608,27 @@ private struct CharacterAppearanceShelfView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 40) {
                     ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
-                        CharacterAppearanceCardView(
+                        let card = CharacterAppearanceCardView(
                             item: item,
                             isFocused: focusedAppearanceID.wrappedValue == item.id,
                             accessibilityID: "character_cast_\(section.role.rawValue)_\(index)"
                         ) {
                             onSelectAnime(item.subjectID)
                         }
-                        .id(item.id)
                         .focused(focusedAppearanceID, equals: item.id)
+
+                        if index == section.items.count - 1 && trailingGuideWidth > 0 {
+                            HStack(alignment: .top, spacing: 0) {
+                                card
+                                Color.clear
+                                    .frame(width: trailingGuideWidth, height: 366)
+                            }
+                            .focusSection()
+                            .id(item.id)
+                        } else {
+                            card
+                                .id(item.id)
+                        }
                     }
                 }
                 .padding(.top, 22)

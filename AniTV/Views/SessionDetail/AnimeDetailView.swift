@@ -228,7 +228,13 @@ struct AnimeDetailView: View {
             await loadData()
         }
         .sheet(isPresented: $showingFullInfo) {
-            fullInfoSheetView
+            DetailFullInfoSheetView(
+                title: displayName,
+                subtitle: originalTitle,
+                bodyText: infoText
+            ) {
+                showingFullInfo = false
+            }
         }
         .sheet(item: $selectedCommentForSheet) { comment in
             DetailCommentReaderSheet(comment: comment) {
@@ -477,7 +483,7 @@ struct AnimeDetailView: View {
 
                 VStack(alignment: .leading, spacing: 44) {
                     // B. 剧集列表
-                    if isEpisodesLoading || !episodes.isEmpty {
+                    if shouldShowEpisodesSection {
                         episodesSection
                     }
 
@@ -505,7 +511,8 @@ struct AnimeDetailView: View {
                     if !cachedInfoItems.isEmpty || !cachedTagGroups.isEmpty {
                         DetailFooterInfoTagsView(
                             infoItems: cachedInfoItems,
-                            tagGroups: cachedTagGroups
+                            tagGroups: cachedTagGroups,
+                            availableWidth: max(960, screenWidth - 120)
                         )
                         .focused($isFooterFocused)
                         .padding(.top, 12)
@@ -604,6 +611,37 @@ struct AnimeDetailView: View {
     }
 
     // MARK: - Content Sections
+
+    private var shouldShowEpisodesSection: Bool {
+        AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(
+            subject: subject,
+            episodes: episodes,
+            isEpisodesLoading: isEpisodesLoading
+        )
+    }
+
+    private var topmostShelfKind: DetailShelfKind? {
+        if shouldShowEpisodesSection {
+            return .episodes
+        }
+        if !relatedSubjects.isEmpty {
+            return .related
+        }
+        if !characters.isEmpty {
+            return .characters
+        }
+        if !persons.isEmpty {
+            return .staff
+        }
+        if !comments.isEmpty {
+            return .comments
+        }
+        return nil
+    }
+
+    private func shelfTitleOpacity(for kind: DetailShelfKind) -> Double {
+        (topmostShelfKind == kind && stage != .detail) ? 0 : 1
+    }
 
     private var preferredEpisodeIDForDetailEntry: Int? {
         if let lastFocusedEpisodeID, episodes.contains(where: { $0.id == lastFocusedEpisodeID }) {
@@ -715,7 +753,7 @@ struct AnimeDetailView: View {
     }
 
     private var relatedSubjectsSection: some View {
-        let relatedMoveUpHandler: (() -> Void)? = (!isEpisodesLoading && episodes.isEmpty)
+        let relatedMoveUpHandler: (() -> Void)? = (topmostShelfKind == .related)
             ? { returnToHeroStage() }
             : nil
 
@@ -724,7 +762,9 @@ struct AnimeDetailView: View {
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 80)
+                .opacity(shelfTitleOpacity(for: .related))
                 .offset(y: isRelatedTitleLifted ? -16 : 0)
+                .animation(stageTransitionAnimation, value: stage)
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isRelatedTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -765,7 +805,7 @@ struct AnimeDetailView: View {
             }
             .onChange(of: focusedRelatedSubjectID) { _, newID in
                 if let newID {
-                    hasScrolledBelowEpisodes = true
+                    hasScrolledBelowEpisodes = (topmostShelfKind != .related)
                     lastDetailFocusTarget = .relatedSubject(newID)
                     dropShelfTitles(except: .related)
                     if let index = cachedRelatedSubjectIDs.firstIndex(of: newID) {
@@ -773,6 +813,11 @@ struct AnimeDetailView: View {
                     }
                 }
                 updateRelatedTitleLiftState(for: newID)
+            }
+        }
+        .onMoveCommand { direction in
+            if direction == .up, topmostShelfKind == .related {
+                returnToHeroStage()
             }
         }
         .focusSection()
@@ -784,7 +829,9 @@ struct AnimeDetailView: View {
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 80)
+                .opacity(shelfTitleOpacity(for: .characters))
                 .offset(y: isCharactersTitleLifted ? -16 : 0)
+                .animation(stageTransitionAnimation, value: stage)
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCharactersTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -825,7 +872,7 @@ struct AnimeDetailView: View {
             }
             .onChange(of: focusedCharacterID) { _, newID in
                 if let newID {
-                    hasScrolledBelowEpisodes = true
+                    hasScrolledBelowEpisodes = (topmostShelfKind != .characters)
                     lastDetailFocusTarget = .character(newID)
                     dropShelfTitles(except: .characters)
                     if let index = cachedDisplayedCharacterIDs.firstIndex(of: newID) {
@@ -833,6 +880,11 @@ struct AnimeDetailView: View {
                     }
                 }
                 updateCharactersTitleLiftState(for: newID)
+            }
+        }
+        .onMoveCommand { direction in
+            if direction == .up, topmostShelfKind == .characters {
+                returnToHeroStage()
             }
         }
         .focusSection()
@@ -844,7 +896,9 @@ struct AnimeDetailView: View {
                 .font(.system(size: 32, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 80)
+                .opacity(shelfTitleOpacity(for: .staff))
                 .offset(y: isStaffTitleLifted ? -16 : 0)
+                .animation(stageTransitionAnimation, value: stage)
                 .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isStaffTitleLifted)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -882,7 +936,7 @@ struct AnimeDetailView: View {
             }
             .onChange(of: focusedStaffKey) { _, newKey in
                 if let newKey {
-                    hasScrolledBelowEpisodes = true
+                    hasScrolledBelowEpisodes = (topmostShelfKind != .staff)
                     lastDetailFocusTarget = .staff(newKey)
                     dropShelfTitles(except: .staff)
                     if let index = cachedDisplayedPersonKeys.firstIndex(of: newKey) {
@@ -890,6 +944,11 @@ struct AnimeDetailView: View {
                     }
                 }
                 updateStaffTitleLiftState(for: newKey)
+            }
+        }
+        .onMoveCommand { direction in
+            if direction == .up, topmostShelfKind == .staff {
+                returnToHeroStage()
             }
         }
         .focusSection()
@@ -907,7 +966,7 @@ struct AnimeDetailView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text("番剧吐槽")
+                Text("吐槽箱")
                     .font(.system(size: 32, weight: .bold))
                     .foregroundStyle(.white)
 
@@ -918,7 +977,9 @@ struct AnimeDetailView: View {
                 }
             }
             .padding(.horizontal, 80)
+            .opacity(shelfTitleOpacity(for: .comments))
             .offset(y: isCommentsTitleLifted ? -16 : 0)
+            .animation(stageTransitionAnimation, value: stage)
             .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isCommentsTitleLifted)
 
             HStack(alignment: .top, spacing: 44) {
@@ -951,7 +1012,7 @@ struct AnimeDetailView: View {
             .padding(.bottom, 26)
             .onChange(of: focusedCommentID) { _, newID in
                 if let newID {
-                    hasScrolledBelowEpisodes = true
+                    hasScrolledBelowEpisodes = (topmostShelfKind != .comments)
                     lastDetailFocusTarget = .comment(newID)
                     dropShelfTitles(except: .comments)
                 }
@@ -961,44 +1022,18 @@ struct AnimeDetailView: View {
                 }
             }
         }
-        .focusSection()
-    }
-
-    private var fullInfoSheetView: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(displayName)
-                    .font(.title.bold())
-
-                if !originalTitle.isEmpty && originalTitle != displayName {
-                    Text(originalTitle)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            ScrollView {
-                Text(infoText)
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                Spacer()
-                Button("关闭") {
-                    showingFullInfo = false
-                }
-                .buttonStyle(.borderedProminent)
-                Spacer()
+        .onMoveCommand { direction in
+            if direction == .up, topmostShelfKind == .comments {
+                returnToHeroStage()
             }
         }
-        .padding(60)
+        .focusSection()
     }
 
     // MARK: - Vertical Stage Transition Logic
 
     private var hasLowerDetailContent: Bool {
-        if isEpisodesLoading || !episodes.isEmpty || !relatedSubjects.isEmpty || !characters.isEmpty || !persons.isEmpty || !comments.isEmpty {
+        if shouldShowEpisodesSection || !relatedSubjects.isEmpty || !characters.isEmpty || !persons.isEmpty || !comments.isEmpty {
             return true
         }
         return !cachedInfoItems.isEmpty || !cachedTagGroups.isEmpty
@@ -1067,6 +1102,9 @@ struct AnimeDetailView: View {
         verticalScrollPosition.scrollTo(y: 0)
         focusedEpisodeID = nil
         focusedRelatedSubjectID = nil
+        focusedCharacterID = nil
+        focusedStaffKey = nil
+        focusedCommentID = nil
         withAnimation(stageTransitionAnimation) {
             stage = .hero
         }
@@ -1126,7 +1164,7 @@ struct AnimeDetailView: View {
 
     private func focusSavedDetailTarget() {
         switch lastDetailFocusTarget {
-        case .episode(let id) where episodes.contains(where: { $0.id == id }):
+        case .episode(let id) where shouldShowEpisodesSection && episodes.contains(where: { $0.id == id }):
             focusedEpisodeID = id
         case .relatedSubject(let id) where relatedSubjects.contains(where: { $0.id == id }):
             focusedRelatedSubjectID = id
@@ -1144,7 +1182,7 @@ struct AnimeDetailView: View {
     }
 
     private func focusTopmostDetailItem() {
-        if !episodes.isEmpty {
+        if shouldShowEpisodesSection && !episodes.isEmpty {
             focusedEpisodeID = preferredEpisodeIDForDetailEntry
         } else if let firstRelated = relatedSubjects.first {
             focusedRelatedSubjectID = firstRelated.id

@@ -287,7 +287,7 @@ struct CharacterCommentCardView: View {
 
 // MARK: - tvOS 长文本滚动阅读容器
 
-private enum ReaderSheetFocus: Hashable {
+enum ReaderSheetFocus: Hashable {
     case content
     case closeButton
 }
@@ -298,7 +298,7 @@ private struct ReaderScrollMetrics: Equatable {
     var visibleHeight: CGFloat = 0
 }
 
-private struct CharacterScrollableReaderBox<Content: View>: View {
+struct CharacterScrollableReaderBox<Content: View>: View {
     let focusBinding: FocusState<ReaderSheetFocus?>.Binding
     let focusScope: Namespace.ID
     var showsFocusHighlight: Bool = true
@@ -587,7 +587,7 @@ struct CharacterAllCommentsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
-                Text("角色吐槽")
+                Text("吐槽箱")
                     .font(.system(size: 38, weight: .bold))
                     .foregroundStyle(.white)
 

@@ -317,4 +317,40 @@ final class AnimeDetailMetadataBuilderTests: XCTestCase {
             "2025-12-02"
         )
     }
+
+    func testShouldDisplayEpisodesSectionHidesSingleEpisodeSubject() {
+        func makeEpisode(_ id: Int) -> BgmEpisodeInfo {
+            BgmEpisodeInfo(
+                id: id,
+                subjectId: 1,
+                type: 0,
+                ep: Double(id),
+                sort: Double(id),
+                name: "Ep \(id)",
+                nameCN: "",
+                duration: "1h46m",
+                durationSeconds: 6360,
+                airdate: "",
+                comment: 0,
+                desc: "",
+                disc: 0
+            )
+        }
+
+        let movieCN = SubjectDetailDTO(id: 160209, type: 2, name: "君の名は。", platform: "剧场版", eps: 1, totalEpisodes: 1)
+        let movieEN = SubjectDetailDTO(id: 311, type: 2, name: "千と千尋の神隠し", platform: "movie", eps: 1, totalEpisodes: 1)
+        let tvSingle = SubjectDetailDTO(id: 101, type: 2, name: "TV Show", platform: "TV", eps: 1, totalEpisodes: 1)
+        let ovaSingle = SubjectDetailDTO(id: 102, type: 2, name: "OVA Show", platform: "OVA", eps: 1, totalEpisodes: 1)
+        let tvMulti = SubjectDetailDTO(id: 103, type: 2, name: "TV Multi", platform: "TV", eps: 12, totalEpisodes: 12)
+
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: movieCN, episodes: [makeEpisode(1)], isEpisodesLoading: false))
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: movieEN, episodes: [makeEpisode(1)], isEpisodesLoading: false))
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: tvSingle, episodes: [makeEpisode(1)], isEpisodesLoading: false))
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: ovaSingle, episodes: [makeEpisode(1)], isEpisodesLoading: false))
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: tvSingle, episodes: [], isEpisodesLoading: true))
+        XCTAssertFalse(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: movieCN, episodes: [], isEpisodesLoading: false))
+        XCTAssertTrue(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: movieCN, episodes: [makeEpisode(1), makeEpisode(2)], isEpisodesLoading: false))
+        XCTAssertTrue(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: tvMulti, episodes: [], isEpisodesLoading: true))
+        XCTAssertTrue(AnimeDetailMetadataBuilder.shouldDisplayEpisodesSection(subject: nil, episodes: [], isEpisodesLoading: true))
+    }
 }
