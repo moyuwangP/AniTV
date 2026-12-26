@@ -54,6 +54,47 @@ nonisolated enum SearchAirQuarter: Int, CaseIterable, Identifiable, Hashable, Se
             return "Q4（9-11月）"
         }
     }
+
+    static func current(
+        for referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (year: Int, quarter: SearchAirQuarter) {
+        let year = calendar.component(.year, from: referenceDate)
+        let month = calendar.component(.month, from: referenceDate)
+
+        switch month {
+        case 12:
+            return (year + 1, .q1)
+        case 1, 2:
+            return (year, .q1)
+        case 3, 4, 5:
+            return (year, .q2)
+        case 6, 7, 8:
+            return (year, .q3)
+        default:
+            return (year, .q4)
+        }
+    }
+
+    func next(from year: Int) -> (year: Int, quarter: SearchAirQuarter) {
+        switch self {
+        case .q1:
+            return (year, .q2)
+        case .q2:
+            return (year, .q3)
+        case .q3:
+            return (year, .q4)
+        case .q4:
+            return (year + 1, .q1)
+        }
+    }
+}
+
+nonisolated struct SearchDateYearOption: Identifiable, Hashable, Sendable {
+    let year: Int
+    let quarters: [SearchAirQuarter]
+
+    var id: Int { year }
 }
 
 nonisolated struct SearchDateFilter: Hashable, Sendable {
@@ -97,14 +138,59 @@ nonisolated struct SearchDateFilter: Hashable, Sendable {
         }
     }
 
+    static func latestAvailableQuarter(
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (year: Int, quarter: SearchAirQuarter) {
+        let current = SearchAirQuarter.current(for: referenceDate, calendar: calendar)
+        return current.quarter.next(from: current.year)
+    }
+
     static func availableYears(
         referenceDate: Date = Date(),
         calendar: Calendar = .current,
         startYear: Int = 1990
     ) -> [Int] {
-        let currentYear = calendar.component(.year, from: referenceDate)
-        let upperYear = max(startYear, currentYear)
+        let latestYear = latestAvailableQuarter(referenceDate: referenceDate, calendar: calendar).year
+        let upperYear = max(startYear, latestYear)
         return Array((startYear...upperYear).reversed())
+    }
+
+    static func availableQuarters(
+        for year: Int,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [SearchAirQuarter] {
+        let latest = latestAvailableQuarter(referenceDate: referenceDate, calendar: calendar)
+        return quarters(for: year, latest: latest)
+    }
+
+    static func availableYearOptions(
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        startYear: Int = 1990
+    ) -> [SearchDateYearOption] {
+        let latest = latestAvailableQuarter(referenceDate: referenceDate, calendar: calendar)
+        let upperYear = max(startYear, latest.year)
+        return (startYear...upperYear).reversed().map { year in
+            SearchDateYearOption(
+                year: year,
+                quarters: quarters(for: year, latest: latest)
+            )
+        }
+    }
+
+    private static func quarters(
+        for year: Int,
+        latest: (year: Int, quarter: SearchAirQuarter)
+    ) -> [SearchAirQuarter] {
+        if year < latest.year {
+            return SearchAirQuarter.allCases
+        }
+        if year == latest.year {
+            return SearchAirQuarter.allCases.filter { $0.rawValue <= latest.quarter.rawValue }
+        }
+        return []
     }
 
     private static func formatDate(year: Int, month: Int, day: Int, prefix: String) -> String {

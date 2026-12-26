@@ -907,7 +907,7 @@ private struct SearchResultsScrollContent: View {
     @FocusState private var focusedSuggestion: String?
     @FocusState private var focusedControlPill: SearchControlPill?
 
-    private let availableYears = SearchDateFilter.availableYears()
+    private let availableDateYearOptions = SearchDateFilter.availableYearOptions()
     private let posterWidth: CGFloat = 258
     private let minimumColumnSpacing: CGFloat = 36
     private let rowSpacing: CGFloat = 36
@@ -1027,9 +1027,9 @@ private struct SearchResultsScrollContent: View {
 
             Divider()
 
-            ForEach(availableYears, id: \.self) { year in
+            ForEach(availableDateYearOptions) { yearOption in
                 Menu {
-                    let wholeYearFilter = SearchDateFilter(year: year, quarter: nil)
+                    let wholeYearFilter = SearchDateFilter(year: yearOption.year, quarter: nil)
                     Button {
                         store.selectDateFilter(wholeYearFilter)
                     } label: {
@@ -1038,8 +1038,8 @@ private struct SearchResultsScrollContent: View {
 
                     Divider()
 
-                    ForEach(SearchAirQuarter.allCases) { quarter in
-                        let quarterFilter = SearchDateFilter(year: year, quarter: quarter)
+                    ForEach(yearOption.quarters) { quarter in
+                        let quarterFilter = SearchDateFilter(year: yearOption.year, quarter: quarter)
                         Button {
                             store.selectDateFilter(quarterFilter)
                         } label: {
@@ -1051,8 +1051,8 @@ private struct SearchResultsScrollContent: View {
                     }
                 } label: {
                     menuCheckmarkLabel(
-                        String(year),
-                        isSelected: store.selectedDateFilter?.year == year
+                        String(yearOption.year),
+                        isSelected: store.selectedDateFilter?.year == yearOption.year
                     )
                 }
             }

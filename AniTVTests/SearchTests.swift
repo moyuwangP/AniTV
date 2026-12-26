@@ -425,6 +425,88 @@ final class SearchTests: XCTestCase {
         XCTAssertEqual(q4.airDateFilters, [">=2024-09-01", "<2024-12-01"])
     }
 
+    func testSearchDateFilterAvailableYearsAndQuartersExtendToNextQuarter() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+
+        func makeDate(year: Int, month: Int, day: Int) throws -> Date {
+            try XCTUnwrap(
+                calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 12))
+            )
+        }
+
+        // 2026-12-13 (current: 2027 Q1 -> latest: 2027 Q2)
+        let dec2026 = try makeDate(year: 2026, month: 12, day: 13)
+        let dec2026Years = SearchDateFilter.availableYears(referenceDate: dec2026, calendar: calendar)
+        XCTAssertEqual(dec2026Years.first, 2027)
+        XCTAssertEqual(dec2026Years.last, 1990)
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2027, referenceDate: dec2026, calendar: calendar),
+            [.q1, .q2]
+        )
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2026, referenceDate: dec2026, calendar: calendar),
+            [.q1, .q2, .q3, .q4]
+        )
+
+        // 2026-11-15 (current: 2026 Q4 -> latest: 2027 Q1)
+        let nov2026 = try makeDate(year: 2026, month: 11, day: 15)
+        let nov2026Options = SearchDateFilter.availableYearOptions(referenceDate: nov2026, calendar: calendar)
+        XCTAssertEqual(nov2026Options.first, SearchDateYearOption(year: 2027, quarters: [.q1]))
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2026, referenceDate: nov2026, calendar: calendar),
+            [.q1, .q2, .q3, .q4]
+        )
+
+        // 2027-01-10 and 2027-02-28 (current: 2027 Q1 -> latest: 2027 Q2)
+        for day in [(1, 10), (2, 28)] {
+            let date = try makeDate(year: 2027, month: day.0, day: day.1)
+            let years = SearchDateFilter.availableYears(referenceDate: date, calendar: calendar)
+            XCTAssertEqual(years.first, 2027)
+            XCTAssertEqual(
+                SearchDateFilter.availableQuarters(for: 2027, referenceDate: date, calendar: calendar),
+                [.q1, .q2]
+            )
+        }
+
+        // 2026-03-01 (current: 2026 Q2 -> latest: 2026 Q3)
+        let mar2026 = try makeDate(year: 2026, month: 3, day: 1)
+        XCTAssertEqual(
+            SearchDateFilter.availableYears(referenceDate: mar2026, calendar: calendar).first,
+            2026
+        )
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2026, referenceDate: mar2026, calendar: calendar),
+            [.q1, .q2, .q3]
+        )
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2025, referenceDate: mar2026, calendar: calendar),
+            [.q1, .q2, .q3, .q4]
+        )
+
+        // 2026-06-15 (current: 2026 Q3 -> latest: 2026 Q4)
+        let jun2026 = try makeDate(year: 2026, month: 6, day: 15)
+        XCTAssertEqual(
+            SearchDateFilter.availableYears(referenceDate: jun2026, calendar: calendar).first,
+            2026
+        )
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2026, referenceDate: jun2026, calendar: calendar),
+            [.q1, .q2, .q3, .q4]
+        )
+
+        // 2026-09-01 (current: 2026 Q4 -> latest: 2027 Q1)
+        let sep2026 = try makeDate(year: 2026, month: 9, day: 1)
+        XCTAssertEqual(
+            SearchDateFilter.availableYears(referenceDate: sep2026, calendar: calendar).first,
+            2027
+        )
+        XCTAssertEqual(
+            SearchDateFilter.availableQuarters(for: 2027, referenceDate: sep2026, calendar: calendar),
+            [.q1]
+        )
+    }
+
     func testSearchTagGroupsAndEffectiveNSFWFilter() {
         XCTAssertFalse(SearchTagGroup.allCases.map(\.displayTitle).contains("系列"))
         XCTAssertFalse(SearchTagGroup.availableGroups(for: .off).contains(.rating))
