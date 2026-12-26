@@ -13,6 +13,7 @@ import SQLiteData
 struct AnimeDetailView: View {
     let bgmId: Int
     let openAnimeDetail: (Int) -> Void
+    let openCharacterDetail: (Int) -> Void
     let openEpisodePlayer: ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void
     let playerDismissRefreshToken: Int
 
@@ -154,11 +155,13 @@ struct AnimeDetailView: View {
         bgmId: Int,
         playerDismissRefreshToken: Int = 0,
         openAnimeDetail: @escaping (Int) -> Void = { _ in },
+        openCharacterDetail: @escaping (Int) -> Void = { _ in },
         openEpisodePlayer: @escaping ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void = { _, _, _, _ in }
     ) {
         self.bgmId = bgmId
         self.playerDismissRefreshToken = playerDismissRefreshToken
         self.openAnimeDetail = openAnimeDetail
+        self.openCharacterDetail = openCharacterDetail
         self.openEpisodePlayer = openEpisodePlayer
     }
 
@@ -766,7 +769,10 @@ struct AnimeDetailView: View {
                             imageURL: character.images?.preferredURL,
                             primaryText: character.name,
                             secondaryText: character.primaryActorName ?? (character.relation.isEmpty ? nil : character.relation),
-                            isFocused: focusedCharacterID == character.id
+                            isFocused: focusedCharacterID == character.id,
+                            action: {
+                                openCharacterDetail(character.id)
+                            }
                         )
                         .id(character.id)
                         .focused($focusedCharacterID, equals: character.id)

@@ -170,6 +170,9 @@ struct SidebarContentView: View {
                         }
                     )
                     .environmentObject(router)
+                case .characterDetail(let characterID):
+                    CharacterDetailScreen(characterID: characterID)
+                        .environmentObject(router)
                 case .episodePlayer(let route):
                     AnimeEpisodePlayerScreen(
                         episodes: route.episodes,
@@ -516,6 +519,7 @@ private struct AnimeDetailScreen: View {
             bgmId: bgmId,
             playerDismissRefreshToken: router.playerDismissRefreshToken,
             openAnimeDetail: router.showAnimeDetail,
+            openCharacterDetail: router.showCharacterDetail,
             openEpisodePlayer: { episodes, episodeInfo, sessionTitle, initialPlaybackPositionSeconds in
                 router.showEpisodePlayer(
                     episodes: episodes,
@@ -531,6 +535,27 @@ private struct AnimeDetailScreen: View {
         .navigationBarBackButtonHidden(true)
         .onExitCommand {
             onClose()
+            router.pop()
+        }
+    }
+}
+
+private struct CharacterDetailScreen: View {
+    @EnvironmentObject private var router: AppRouter
+    let characterID: Int
+    @Namespace private var characterFocusScope
+
+    var body: some View {
+        CharacterDetailView(
+            characterID: characterID,
+            openAnimeDetail: router.showAnimeDetail,
+            openCharacterDetail: router.showCharacterDetail
+        )
+        .focusScope(characterFocusScope)
+        .focusSection()
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .onExitCommand {
             router.pop()
         }
     }

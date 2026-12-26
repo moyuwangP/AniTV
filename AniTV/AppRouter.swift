@@ -11,6 +11,7 @@ import SwiftUI
 
 enum AppRoute: Hashable {
     case animeDetail(Int)
+    case characterDetail(Int)
     case episodePlayer(EpisodePlayerRoute)
 }
 
@@ -31,6 +32,10 @@ final class AppRouter: ObservableObject {
 
     func showAnimeDetail(_ bgmId: Int) {
         path.append(.animeDetail(bgmId))
+    }
+
+    func showCharacterDetail(_ characterID: Int) {
+        path.append(.characterDetail(characterID))
     }
 
     func showEpisodePlayer(

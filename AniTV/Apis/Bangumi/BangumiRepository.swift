@@ -583,6 +583,110 @@ struct BangumiRepository {
         )
     }
 
+    /// 获取角色详情
+    /// GET https://next.bgm.tv/p1/characters/{characterID}
+    func getCharacter(characterID: Int) async throws -> BgmCharacterDetailDTO {
+        try await client.request(
+            BgmCharacterDetailDTO.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/characters/\(characterID)"),
+            headers: await optionalAuthHeaders()
+        )
+    }
+
+    /// 获取角色出演作品
+    /// GET https://next.bgm.tv/p1/characters/{characterID}/casts
+    func getCharacterCasts(
+        characterID: Int,
+        subjectType: Int? = 2,
+        type: Int? = nil,
+        limit: Int = 100,
+        offset: Int = 0
+    ) async throws -> BgmPagedResponse<BgmCharacterSubjectDTO> {
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "limit", value: String(resolvedLimit)),
+            URLQueryItem(name: "offset", value: String(resolvedOffset))
+        ]
+        if let subjectType {
+            queryItems.append(URLQueryItem(name: "subjectType", value: String(subjectType)))
+        }
+        if let type {
+            queryItems.append(URLQueryItem(name: "type", value: String(type)))
+        }
+
+        return try await client.request(
+            BgmPagedResponse<BgmCharacterSubjectDTO>.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/characters/\(characterID)/casts"),
+            queryItems: queryItems,
+            headers: await optionalAuthHeaders()
+        )
+    }
+
+    /// 分页拉取角色全部动画（subjectType = 2）出演记录
+    func fetchAllCharacterAnimeCasts(
+        characterID: Int,
+        pageSize: Int = 100,
+        maxPages: Int = 5
+    ) async throws -> [BgmCharacterSubjectDTO] {
+        let resolvedPageSize = max(1, min(pageSize, 100))
+        var offset = 0
+        var page = 0
+        var collected: [BgmCharacterSubjectDTO] = []
+        var total = Int.max
+
+        while page < maxPages && collected.count < total {
+            let response = try await getCharacterCasts(
+                characterID: characterID,
+                subjectType: 2,
+                type: nil,
+                limit: resolvedPageSize,
+                offset: offset
+            )
+            page += 1
+            total = response.total
+            guard !response.data.isEmpty else { break }
+            collected.append(contentsOf: response.data)
+            offset += response.data.count
+        }
+
+        return collected
+    }
+
+    /// 获取角色关联角色
+    /// GET https://next.bgm.tv/p1/characters/{characterID}/relations
+    func getCharacterRelations(
+        characterID: Int,
+        limit: Int = 100,
+        offset: Int = 0
+    ) async throws -> BgmPagedResponse<BgmCharacterRelationDTO> {
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        return try await client.request(
+            BgmPagedResponse<BgmCharacterRelationDTO>.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/characters/\(characterID)/relations"),
+            queryItems: [
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
+            ],
+            headers: await optionalAuthHeaders()
+        )
+    }
+
+    /// 获取角色吐槽箱（p1 直接返回数组）
+    /// GET https://next.bgm.tv/p1/characters/{characterID}/comments
+    func getCharacterComments(characterID: Int) async throws -> [BgmCharacterCommentDTO] {
+        try await client.request(
+            [BgmCharacterCommentDTO].self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/characters/\(characterID)/comments"),
+            headers: await optionalAuthHeaders()
+        )
+    }
+
     func fetchLargeImages(subjectIDs: [Int]) async throws -> [Int: String] {
         guard !subjectIDs.isEmpty else { return [:] }
 

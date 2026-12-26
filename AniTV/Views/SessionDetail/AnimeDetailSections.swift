@@ -73,6 +73,7 @@ struct DetailCircularPersonCardView: View {
     let primaryText: String
     let secondaryText: String?
     var isFocused: Bool = false
+    var isSpoiler: Bool = false
     var action: () -> Void = {}
 
     private static let avatarProcessor = DownsamplingImageProcessor(size: CGSize(width: 448, height: 448))
@@ -99,27 +100,44 @@ struct DetailCircularPersonCardView: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: 224, height: 224, alignment: .top)
+                            .scaleEffect(isSpoiler ? 1.08 : 1.0)
+                            .blur(radius: isSpoiler ? 16 : 0)
+                            .animation(.easeInOut(duration: 0.25), value: isSpoiler)
                     }
                     .clipShape(Circle())
             }
             .buttonStyle(.card)
             .buttonBorderShape(.circle)
+            .accessibilityLabel(isSpoiler ? "剧透关联角色" : primaryText)
             .frame(width: 224, height: 224)
 
             VStack(alignment: .center, spacing: 4) {
-                Text(primaryText)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                if isSpoiler {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white.opacity(0.22))
+                        .frame(width: 148, height: 24)
+                        .padding(.vertical, 1)
 
-                if let secondaryText, !secondaryText.isEmpty {
-                    Text(secondaryText)
-                        .font(.system(size: 18))
-                        .foregroundStyle(.white.opacity(0.65))
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 96, height: 18)
+                        .padding(.vertical, 2)
+                } else {
+                    Text(primaryText)
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
+
+                    if let secondaryText, !secondaryText.isEmpty {
+                        Text(secondaryText)
+                            .font(.system(size: 18))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(width: 224, alignment: .center)
+            .animation(.easeInOut(duration: 0.25), value: isSpoiler)
             .offset(y: isFocused ? 16 : 0)
             .animation(.interactiveSpring(response: 0.35, dampingFraction: 0.82), value: isFocused)
         }

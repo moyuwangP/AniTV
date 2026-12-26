@@ -1142,3 +1142,706 @@ extension BgmCommentUserDTO {
         self.avatar = avatar
     }
 }
+
+// MARK: - Character Detail (p1)
+
+private nonisolated func normalizedSecureImageURL(from candidates: [String?]) -> URL? {
+    for candidate in candidates {
+        guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            continue
+        }
+        let secureRaw = raw.hasPrefix("http://")
+            ? "https://" + raw.dropFirst("http://".count)
+            : raw
+        if let url = URL(string: secureRaw) {
+            return url
+        }
+    }
+    return nil
+}
+
+extension BgmPersonImages {
+    nonisolated var largePreferredURL: URL? {
+        normalizedSecureImageURL(from: [large, medium, grid, small])
+    }
+}
+
+nonisolated struct BgmCharacterInfoboxValueDTO: Codable, Sendable, Equatable {
+    let k: String?
+    let v: String
+
+    enum CodingKeys: String, CodingKey {
+        case k, v
+    }
+
+    init(k: String? = nil, v: String) {
+        self.k = k
+        self.v = v
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.k = try? container.decodeIfPresent(String.self, forKey: .k)
+        self.v = (try? container.decode(String.self, forKey: .v)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(k, forKey: .k)
+        try container.encode(v, forKey: .v)
+    }
+}
+
+nonisolated struct BgmCharacterInfoboxItemDTO: Codable, Sendable, Equatable {
+    let key: String
+    let values: [BgmCharacterInfoboxValueDTO]
+
+    var displayText: String {
+        values
+            .map { $0.v.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "、")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, values
+    }
+
+    init(key: String, values: [BgmCharacterInfoboxValueDTO]) {
+        self.key = key
+        self.values = values
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = (try? container.decode(String.self, forKey: .key)) ?? ""
+        self.values = (try? container.decodeIfPresent([BgmCharacterInfoboxValueDTO].self, forKey: .values)) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(key, forKey: .key)
+        try container.encode(values, forKey: .values)
+    }
+}
+
+nonisolated struct BgmCharacterDetailDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let nameCN: String
+    let role: Int
+    let infobox: [BgmCharacterInfoboxItemDTO]
+    let info: String
+    let summary: String
+    let images: BgmPersonImages?
+    let comment: Int
+    let collects: Int
+    let lock: Bool
+    let redirect: Int
+    let nsfw: Bool
+
+    var displayName: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedCN
+    }
+
+    var portraitURL: URL? {
+        images?.largePreferredURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nameCN, role, infobox, info, summary, images, comment, collects, lock, redirect, nsfw
+    }
+
+    init(
+        id: Int,
+        name: String,
+        nameCN: String = "",
+        role: Int = 1,
+        infobox: [BgmCharacterInfoboxItemDTO] = [],
+        info: String = "",
+        summary: String = "",
+        images: BgmPersonImages? = nil,
+        comment: Int = 0,
+        collects: Int = 0,
+        lock: Bool = false,
+        redirect: Int = 0,
+        nsfw: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.nameCN = nameCN
+        self.role = role
+        self.infobox = infobox
+        self.info = info
+        self.summary = summary
+        self.images = images
+        self.comment = comment
+        self.collects = collects
+        self.lock = lock
+        self.redirect = redirect
+        self.nsfw = nsfw
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.role = (try? container.decode(Int.self, forKey: .role)) ?? 1
+        self.infobox = (try? container.decodeIfPresent([BgmCharacterInfoboxItemDTO].self, forKey: .infobox)) ?? []
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+        self.images = try? container.decodeIfPresent(BgmPersonImages.self, forKey: .images)
+        self.comment = (try? container.decode(Int.self, forKey: .comment)) ?? 0
+        self.collects = (try? container.decode(Int.self, forKey: .collects)) ?? 0
+        self.lock = (try? container.decode(Bool.self, forKey: .lock)) ?? false
+        self.redirect = (try? container.decode(Int.self, forKey: .redirect)) ?? 0
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encode(role, forKey: .role)
+        try container.encode(infobox, forKey: .infobox)
+        try container.encode(info, forKey: .info)
+        try container.encode(summary, forKey: .summary)
+        try container.encodeIfPresent(images, forKey: .images)
+        try container.encode(comment, forKey: .comment)
+        try container.encode(collects, forKey: .collects)
+        try container.encode(lock, forKey: .lock)
+        try container.encode(redirect, forKey: .redirect)
+        try container.encode(nsfw, forKey: .nsfw)
+    }
+}
+
+nonisolated enum BgmCharacterCastType: Int, Codable, Sendable, CaseIterable {
+    case cv = 0
+    case dub = 1
+    case actor = 2
+    case chineseDub = 3
+    case japaneseDub = 4
+    case englishDub = 5
+    case koreanDub = 6
+
+    var displayLabel: String {
+        switch self {
+        case .cv:
+            return "CV"
+        case .dub:
+            return "配音"
+        case .actor:
+            return "演员"
+        case .chineseDub:
+            return "中配"
+        case .japaneseDub:
+            return "日配"
+        case .englishDub:
+            return "英配"
+        case .koreanDub:
+            return "韩配"
+        }
+    }
+
+    var sortPriority: Int {
+        rawValue
+    }
+}
+
+nonisolated struct BgmSlimPersonDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let nameCN: String
+    let type: Int
+    let info: String
+    let career: [String]
+    let images: BgmPersonImages?
+    let comment: Int
+    let lock: Bool
+    let nsfw: Bool
+
+    var displayName: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedCN
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nameCN, type, info, career, images, comment, lock, nsfw
+    }
+
+    init(
+        id: Int,
+        name: String,
+        nameCN: String = "",
+        type: Int = 1,
+        info: String = "",
+        career: [String] = [],
+        images: BgmPersonImages? = nil,
+        comment: Int = 0,
+        lock: Bool = false,
+        nsfw: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.nameCN = nameCN
+        self.type = type
+        self.info = info
+        self.career = career
+        self.images = images
+        self.comment = comment
+        self.lock = lock
+        self.nsfw = nsfw
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 1
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.career = (try? container.decodeIfPresent([String].self, forKey: .career)) ?? []
+        self.images = try? container.decodeIfPresent(BgmPersonImages.self, forKey: .images)
+        self.comment = (try? container.decode(Int.self, forKey: .comment)) ?? 0
+        self.lock = (try? container.decode(Bool.self, forKey: .lock)) ?? false
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encode(type, forKey: .type)
+        try container.encode(info, forKey: .info)
+        try container.encode(career, forKey: .career)
+        try container.encodeIfPresent(images, forKey: .images)
+        try container.encode(comment, forKey: .comment)
+        try container.encode(lock, forKey: .lock)
+        try container.encode(nsfw, forKey: .nsfw)
+    }
+}
+
+nonisolated struct BgmCharacterCastDTO: Codable, Sendable {
+    let person: BgmSlimPersonDTO
+    let relation: Int
+    let summary: String
+
+    var castType: BgmCharacterCastType? {
+        BgmCharacterCastType(rawValue: relation)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case person, relation, summary
+    }
+
+    init(person: BgmSlimPersonDTO, relation: Int = 0, summary: String = "") {
+        self.person = person
+        self.relation = relation
+        self.summary = summary
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.person = try container.decode(BgmSlimPersonDTO.self, forKey: .person)
+        self.relation = (try? container.decode(Int.self, forKey: .relation)) ?? 0
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(person, forKey: .person)
+        try container.encode(relation, forKey: .relation)
+        try container.encode(summary, forKey: .summary)
+    }
+}
+
+nonisolated struct BgmCharacterSlimSubjectDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let nameCN: String
+    let type: Int
+    let info: String
+    let locked: Bool
+    let nsfw: Bool
+    let rating: SubjectRating
+    let images: SubjectImages?
+
+    var displayTitle: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedCN
+    }
+
+    var posterURL: URL? {
+        normalizedSecureImageURL(from: [images?.large, images?.common, images?.medium])
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nameCN, type, info, locked, nsfw, rating, images
+    }
+
+    init(
+        id: Int,
+        name: String,
+        nameCN: String = "",
+        type: Int = 2,
+        info: String = "",
+        locked: Bool = false,
+        nsfw: Bool = false,
+        rating: SubjectRating = SubjectRating(rank: 0, score: 0, total: 0),
+        images: SubjectImages? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.nameCN = nameCN
+        self.type = type
+        self.info = info
+        self.locked = locked
+        self.nsfw = nsfw
+        self.rating = rating
+        self.images = images
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.locked = (try? container.decode(Bool.self, forKey: .locked)) ?? false
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+        self.rating = (try? container.decode(SubjectRating.self, forKey: .rating)) ?? SubjectRating(rank: 0, score: 0, total: 0)
+        self.images = try? container.decodeIfPresent(SubjectImages.self, forKey: .images)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encode(type, forKey: .type)
+        try container.encode(info, forKey: .info)
+        try container.encode(locked, forKey: .locked)
+        try container.encode(nsfw, forKey: .nsfw)
+        try container.encode(rating, forKey: .rating)
+        try container.encodeIfPresent(images, forKey: .images)
+    }
+}
+
+nonisolated struct BgmCharacterSubjectDTO: Codable, Sendable {
+    let subject: BgmCharacterSlimSubjectDTO
+    let casts: [BgmCharacterCastDTO]
+    let type: Int
+
+    enum CodingKeys: String, CodingKey {
+        case subject, casts, type
+    }
+
+    init(subject: BgmCharacterSlimSubjectDTO, casts: [BgmCharacterCastDTO] = [], type: Int) {
+        self.subject = subject
+        self.casts = casts
+        self.type = type
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.subject = try container.decode(BgmCharacterSlimSubjectDTO.self, forKey: .subject)
+        self.casts = (try? container.decodeIfPresent([BgmCharacterCastDTO].self, forKey: .casts)) ?? []
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(subject, forKey: .subject)
+        try container.encode(casts, forKey: .casts)
+        try container.encode(type, forKey: .type)
+    }
+}
+
+nonisolated struct BgmSlimCharacterDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let nameCN: String
+    let role: Int
+    let info: String
+    let images: BgmPersonImages?
+    let comment: Int
+    let lock: Bool
+    let nsfw: Bool
+
+    var displayName: String {
+        let trimmedCN = nameCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? name.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedCN
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nameCN, role, info, images, comment, lock, nsfw
+    }
+
+    init(
+        id: Int,
+        name: String,
+        nameCN: String = "",
+        role: Int = 1,
+        info: String = "",
+        images: BgmPersonImages? = nil,
+        comment: Int = 0,
+        lock: Bool = false,
+        nsfw: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.nameCN = nameCN
+        self.role = role
+        self.info = info
+        self.images = images
+        self.comment = comment
+        self.lock = lock
+        self.nsfw = nsfw
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.role = (try? container.decode(Int.self, forKey: .role)) ?? 1
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.images = try? container.decodeIfPresent(BgmPersonImages.self, forKey: .images)
+        self.comment = (try? container.decode(Int.self, forKey: .comment)) ?? 0
+        self.lock = (try? container.decode(Bool.self, forKey: .lock)) ?? false
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(nameCN, forKey: .nameCN)
+        try container.encode(role, forKey: .role)
+        try container.encode(info, forKey: .info)
+        try container.encodeIfPresent(images, forKey: .images)
+        try container.encode(comment, forKey: .comment)
+        try container.encode(lock, forKey: .lock)
+        try container.encode(nsfw, forKey: .nsfw)
+    }
+}
+
+nonisolated struct BgmPersonRelationTypeDTO: Codable, Sendable, Equatable {
+    let id: Int
+    let cn: String
+    let desc: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, cn, desc
+    }
+
+    init(id: Int, cn: String = "", desc: String = "") {
+        self.id = id
+        self.cn = cn
+        self.desc = desc
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.cn = (try? container.decode(String.self, forKey: .cn)) ?? ""
+        self.desc = (try? container.decode(String.self, forKey: .desc)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(cn, forKey: .cn)
+        try container.encode(desc, forKey: .desc)
+    }
+}
+
+nonisolated struct BgmCharacterRelationDTO: Codable, Sendable {
+    let character: BgmSlimCharacterDTO
+    let relation: BgmPersonRelationTypeDTO
+    let spoiler: Bool
+    let ended: Bool
+    let comment: String
+
+    var uniqueKey: String {
+        "\(character.id)-\(relation.id)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case character, relation, spoiler, ended, comment
+    }
+
+    init(
+        character: BgmSlimCharacterDTO,
+        relation: BgmPersonRelationTypeDTO,
+        spoiler: Bool = false,
+        ended: Bool = false,
+        comment: String = ""
+    ) {
+        self.character = character
+        self.relation = relation
+        self.spoiler = spoiler
+        self.ended = ended
+        self.comment = comment
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.character = try container.decode(BgmSlimCharacterDTO.self, forKey: .character)
+        self.relation = (try? container.decode(BgmPersonRelationTypeDTO.self, forKey: .relation)) ?? BgmPersonRelationTypeDTO(id: 0)
+        self.spoiler = (try? container.decode(Bool.self, forKey: .spoiler)) ?? false
+        self.ended = (try? container.decode(Bool.self, forKey: .ended)) ?? false
+        self.comment = (try? container.decode(String.self, forKey: .comment)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(character, forKey: .character)
+        try container.encode(relation, forKey: .relation)
+        try container.encode(spoiler, forKey: .spoiler)
+        try container.encode(ended, forKey: .ended)
+        try container.encode(comment, forKey: .comment)
+    }
+}
+
+nonisolated struct BgmCharacterCommentReplyDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let mainID: Int
+    let creatorID: Int
+    let relatedID: Int
+    let createdAt: Int
+    let content: String
+    let state: Int
+    let user: BgmCommentUserDTO?
+
+    var authorDisplayName: String {
+        user?.displayName ?? "匿名用户"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, mainID, creatorID, relatedID, createdAt, content, state, user
+    }
+
+    init(
+        id: Int,
+        mainID: Int = 0,
+        creatorID: Int = 0,
+        relatedID: Int = 0,
+        createdAt: Int = 0,
+        content: String,
+        state: Int = 0,
+        user: BgmCommentUserDTO? = nil
+    ) {
+        self.id = id
+        self.mainID = mainID
+        self.creatorID = creatorID
+        self.relatedID = relatedID
+        self.createdAt = createdAt
+        self.content = content
+        self.state = state
+        self.user = user
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.mainID = (try? container.decode(Int.self, forKey: .mainID)) ?? 0
+        self.creatorID = (try? container.decode(Int.self, forKey: .creatorID)) ?? 0
+        self.relatedID = (try? container.decode(Int.self, forKey: .relatedID)) ?? 0
+        self.createdAt = (try? container.decode(Int.self, forKey: .createdAt)) ?? 0
+        self.content = (try? container.decode(String.self, forKey: .content)) ?? ""
+        self.state = (try? container.decode(Int.self, forKey: .state)) ?? 0
+        self.user = try? container.decodeIfPresent(BgmCommentUserDTO.self, forKey: .user)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(mainID, forKey: .mainID)
+        try container.encode(creatorID, forKey: .creatorID)
+        try container.encode(relatedID, forKey: .relatedID)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(content, forKey: .content)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(user, forKey: .user)
+    }
+}
+
+nonisolated struct BgmCharacterCommentDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let mainID: Int
+    let creatorID: Int
+    let relatedID: Int
+    let createdAt: Int
+    let content: String
+    let state: Int
+    let user: BgmCommentUserDTO?
+    let replies: [BgmCharacterCommentReplyDTO]
+
+    var authorDisplayName: String {
+        user?.displayName ?? "匿名用户"
+    }
+
+    var visibleReplies: [BgmCharacterCommentReplyDTO] {
+        replies.filter {
+            $0.state == 0 && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, mainID, creatorID, relatedID, createdAt, content, state, user, replies
+    }
+
+    init(
+        id: Int,
+        mainID: Int = 0,
+        creatorID: Int = 0,
+        relatedID: Int = 0,
+        createdAt: Int = 0,
+        content: String,
+        state: Int = 0,
+        user: BgmCommentUserDTO? = nil,
+        replies: [BgmCharacterCommentReplyDTO] = []
+    ) {
+        self.id = id
+        self.mainID = mainID
+        self.creatorID = creatorID
+        self.relatedID = relatedID
+        self.createdAt = createdAt
+        self.content = content
+        self.state = state
+        self.user = user
+        self.replies = replies
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.mainID = (try? container.decode(Int.self, forKey: .mainID)) ?? 0
+        self.creatorID = (try? container.decode(Int.self, forKey: .creatorID)) ?? 0
+        self.relatedID = (try? container.decode(Int.self, forKey: .relatedID)) ?? 0
+        self.createdAt = (try? container.decode(Int.self, forKey: .createdAt)) ?? 0
+        self.content = (try? container.decode(String.self, forKey: .content)) ?? ""
+        self.state = (try? container.decode(Int.self, forKey: .state)) ?? 0
+        self.user = try? container.decodeIfPresent(BgmCommentUserDTO.self, forKey: .user)
+        self.replies = (try? container.decodeIfPresent([BgmCharacterCommentReplyDTO].self, forKey: .replies)) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(mainID, forKey: .mainID)
+        try container.encode(creatorID, forKey: .creatorID)
+        try container.encode(relatedID, forKey: .relatedID)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(content, forKey: .content)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(user, forKey: .user)
+        try container.encode(replies, forKey: .replies)
+    }
+}
