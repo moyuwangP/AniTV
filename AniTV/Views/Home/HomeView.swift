@@ -251,23 +251,85 @@ final class HomeContentStore: ObservableObject {
     }
 }
 
+enum HomeStage: Equatable {
+    case hero
+    case browse
+}
+
+struct HomeHeroMotionMetrics: Equatable {
+    let screenHeight: CGFloat
+    let heroOverlayHeight: CGFloat
+    let browseIndicatorTopY: CGFloat
+    let indicatorHeroGap: CGFloat
+    let heroBrowsePeekHeight: CGFloat
+    let browsePeekOffsetY: CGFloat
+    let heroDismissScrollDistance: CGFloat
+
+    init(screenHeight: CGFloat) {
+        let safeHeight = max(screenHeight, 1)
+        self.screenHeight = safeHeight
+        self.heroOverlayHeight = max(540, safeHeight * 0.70)
+        self.browseIndicatorTopY = min(max((safeHeight * 0.12).rounded(), 110), 150)
+        self.indicatorHeroGap = 18
+        self.heroBrowsePeekHeight = max(80, self.browseIndicatorTopY - self.indicatorHeroGap)
+        self.browsePeekOffsetY = max(0, self.heroOverlayHeight - self.browseIndicatorTopY)
+        self.heroDismissScrollDistance = max(120, self.heroBrowsePeekHeight * 1.4)
+    }
+
+    func heroStageOffset(for stage: HomeStage) -> CGFloat {
+        switch stage {
+        case .hero:
+            return 0
+        case .browse:
+            return -(screenHeight - heroBrowsePeekHeight)
+        }
+    }
+
+    func heroBrowseDismissOffset(browseScrollOffset: CGFloat) -> CGFloat {
+        let clamped = max(0, browseScrollOffset)
+        guard heroDismissScrollDistance > 0 else { return -heroBrowsePeekHeight }
+        let t = min(clamped / heroDismissScrollDistance, 1)
+        let eased = 1 - (1 - t) * (1 - t)
+        return -heroBrowsePeekHeight * eased
+    }
+
+    func browseStageOffset(for stage: HomeStage) -> CGFloat {
+        stage == .browse ? 0 : browsePeekOffsetY
+    }
+
+    func heroOverlayOffset(for stage: HomeStage) -> CGFloat {
+        switch stage {
+        case .hero:
+            return 0
+        case .browse:
+            return -(heroOverlayHeight + 24)
+        }
+    }
+}
+
 struct HomeView: View {
+    @Binding var columnVisibility: NavigationSplitViewVisibility
+    @Binding var isSidebarRevealLocked: Bool
     let openAnimeDetail: (Int) -> Void
     let continueWatchingRefreshToken: Int
     let openEpisodePlayer: ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void
 
-    private enum ScrollTarget {
-        case heroTop
-    }
-
     init(
+        columnVisibility: Binding<NavigationSplitViewVisibility> = .constant(.detailOnly),
+        isSidebarRevealLocked: Binding<Bool> = .constant(false),
         openAnimeDetail: @escaping (Int) -> Void,
         continueWatchingRefreshToken: Int = 0,
         openEpisodePlayer: @escaping ([BgmEpisodeInfo], BgmEpisodeInfo, String, Int?) -> Void = { _, _, _, _ in }
     ) {
+        self._columnVisibility = columnVisibility
+        self._isSidebarRevealLocked = isSidebarRevealLocked
         self.openAnimeDetail = openAnimeDetail
         self.continueWatchingRefreshToken = continueWatchingRefreshToken
         self.openEpisodePlayer = openEpisodePlayer
+    }
+
+    private var stageTransitionAnimation: Animation {
+        .spring(response: 0.58, dampingFraction: 0.90)
     }
 
     @Environment(\.resetFocus) private var resetFocus
@@ -275,185 +337,230 @@ struct HomeView: View {
     @StateObject private var store = HomeContentStore()
     @ObservedObject private var heroStore = HeroCarouselStore.shared
     @State private var loadTask: Task<Void, Never>?
-    @State private var scrollOffset: CGFloat = 0
-    @State private var didResetInitialScroll = false
-    @State private var heroDefaultFocusTask: Task<Void, Never>?
+    @State private var stage: HomeStage = .hero
+    @State private var verticalScrollPosition = ScrollPosition(edge: .top)
+    @State private var browseScrollOffset: CGFloat = 0
+    @State private var stageFocusTask: Task<Void, Never>?
+    @State private var hasAppearedOnce = false
+    @State private var lastFocusedContinueWatchingID: Int?
+    @State private var lastFocusedTrendingID: Int?
     @State private var preferredHeroFocusTarget: HeroActionButtonFocus = .play
     @State private var isHeroFocused = false
+    @State private var isPreviousTriggerSuppressed = false
+    @State private var isSidebarTransitionLocked = false
+    @FocusState private var focusedHeroButton: HeroActionButtonFocus?
+    @FocusState private var focusedContinueWatchingID: Int?
+    @FocusState private var focusedTrendingID: Int?
     @Namespace private var heroFocusScope
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            GeometryReader { proxy in
-                let heroOffset = heroVerticalOffset(
-                    scrollOffset: scrollOffset,
-                    heroHeight: proxy.size.height
-                )
+    private var shouldLockSidebar: Bool {
+        stage == .browse || isSidebarTransitionLocked
+    }
 
-                HeroCarouselView(
-                    openAnimeDetail: openAnimeDetail,
-                    isCarouselActive: isHeroFocused
-                )
-                .ignoresSafeArea()
-                .offset(y: heroOffset)
+    private var hasBrowseContent: Bool {
+        !heroStore.isLoading && (!store.continueWatchingItems.isEmpty || !store.trendingItems.isEmpty)
+    }
+
+    private var isAnyBrowseItemFocused: Bool {
+        focusedContinueWatchingID != nil || focusedTrendingID != nil
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let metrics = HomeHeroMotionMetrics(screenHeight: proxy.size.height)
+            let stageHeroOffset = metrics.heroStageOffset(for: stage)
+            let browseDismissOffset = stage == .browse
+                ? metrics.heroBrowseDismissOffset(browseScrollOffset: browseScrollOffset)
+                : 0
+
+            ZStack(alignment: .top) {
+                // Layer 1: Fixed-size Hero backdrop + softened bottom gradient (dual decoupled offsets)
+                ZStack {
+                    HeroCarouselView(
+                        size: proxy.size,
+                        openAnimeDetail: openAnimeDetail,
+                        isCarouselActive: stage == .hero && isHeroFocused
+                    )
+
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black.opacity(0.14), location: 0.55),
+                            .init(color: .black.opacity(0.40), location: 0.86),
+                            .init(color: .black.opacity(0.68), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .clipped()
+                .offset(y: stageHeroOffset)
+                .animation(stageTransitionAnimation, value: stage)
+                .offset(y: browseDismissOffset)
 
                 LinearGradient(
                     colors: [
                         .clear,
-                        .black.opacity(0.12),
-                        .black.opacity(0.32),
-                        .black.opacity(0.55)
+                        .black.opacity(0.18),
+                        .black.opacity(0.42)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .ignoresSafeArea()
+                .frame(width: proxy.size.width, height: proxy.size.height * 0.48)
+                .frame(maxHeight: .infinity, alignment: .bottom)
                 .allowsHitTesting(false)
-                .offset(y: heroOffset)
+                .opacity(stage == .hero ? 1 : 0)
+                .animation(stageTransitionAnimation, value: stage)
 
-                ScrollViewReader { scrollProxy in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ZStack(alignment: .bottomLeading) {
-                                Color.clear
+                // Layer 2: Browse stage (indicator + Continue Watching + Trending)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear
+                            .frame(height: metrics.browseIndicatorTopY)
 
-                                if let item = heroStore.currentItem {
-                                    let epStatus = heroStore.watchingStatusBySubjectID[item.id]
-                                    let isWatching = (heroStore.currentProfile?.isAuthenticated == true) && (epStatus != nil)
-                                    let playTitle: String = {
-                                        if let epStatus, epStatus > 0 {
-                                            return "第\(epStatus + 1)集"
-                                        }
-                                        return "立即播放"
-                                    }()
-                                    let itemDescription = heroStore.displayDescription(for: item)
+                        if heroStore.items.count > 1 {
+                            CustomIndexBar(
+                                numberOfPages: heroStore.items.count,
+                                currentPage: heroStore.selection,
+                                duration: 10,
+                                isActive: stage == .hero && isHeroFocused
+                            )
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("home_hero_indicator")
+                        }
 
-                                    HomeHeroOverlayView(
-                                        item: item,
-                                        itemCount: heroStore.items.count,
-                                        selection: heroStore.selection,
-                                        isWatching: isWatching,
-                                        playTitle: playTitle,
-                                        description: itemDescription,
-                                        onPlay: { handleHeroPlay(for: item) },
-                                        onToggleWatching: { handleHeroToggleWatching(for: item) },
-                                        openAnimeDetail: openAnimeDetail,
-                                        onMoveToPrevious: {
-                                            heroStore.moveSelection(by: -1)
-                                        },
-                                        onMoveToNext: {
-                                            heroStore.moveSelection(by: 1)
-                                        },
-                                        defaultFocusScope: heroFocusScope,
-                                        preferredFocusTarget: preferredHeroFocusTarget,
-                                        onActionFocused: rememberHeroActionFocused,
-                                        onFocusChange: { isHeroFocused = $0 },
-                                        prefersDefaultFocus: true
-                                    )
-                                    .frame(maxWidth: proxy.size.width * 0.58, alignment: .leading)
-                                    .padding(.leading, 80)
-                                    .focusScope(heroFocusScope)
-                                    .focusSection()
-                                    .transition(.opacity.combined(with: .move(edge: .leading)))
-                                }
-                            }
-                            .frame(height: max(540, proxy.size.height * 0.70))
-                            .frame(maxWidth: .infinity)
-                            .id(ScrollTarget.heroTop)
-                            if heroStore.items.count > 1 {
-                                CustomIndexBar(
-                                    numberOfPages: heroStore.items.count,
-                                    currentPage: heroStore.selection,
-                                    duration: 10,
-                                    isActive: isHeroFocused
-                                )
-                                .frame(maxWidth: .infinity, alignment: .center)
-//                                    .padding(.bottom, -10)
-                                .allowsHitTesting(false)
-                            }
-
-                            if !heroStore.isLoading {
-                                if store.shouldShowContinueWatching {
-                                    HomePosterShelfView(
-                                        title: "继续观看",
-                                        items: store.continueWatchingItems,
-                                        isLoading: store.isLoadingContinueWatching,
-                                        availableWidth: proxy.size.width,
-                                        openAnimeDetail: openAnimeDetail,
-                                        onItemAppear: { item in
-                                            Task {
-                                                await store.loadMoreContinueWatchingIfNeeded(
-                                                    currentItem: item,
-                                                    database: database
-                                                )
-                                            }
-                                        },
-                                        showsLoadingTail: store.isLoadingMoreContinueWatching
-                                    )
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                                }
-
+                        if !heroStore.isLoading {
+                            if store.shouldShowContinueWatching {
                                 HomePosterShelfView(
-                                    title: "热门条目",
-                                    items: store.trendingItems,
-                                    isLoading: store.isLoadingTrending,
+                                    title: "继续观看",
+                                    items: store.continueWatchingItems,
+                                    isLoading: store.isLoadingContinueWatching,
                                     availableWidth: proxy.size.width,
+                                    focusedItemID: $focusedContinueWatchingID,
                                     openAnimeDetail: openAnimeDetail,
                                     onItemAppear: { item in
                                         Task {
-                                            await store.loadMoreTrendingIfNeeded(currentItem: item)
+                                            await store.loadMoreContinueWatchingIfNeeded(
+                                                currentItem: item,
+                                                database: database
+                                            )
                                         }
                                     },
-                                    showsLoadingTail: store.isLoadingMoreTrending
+                                    showsLoadingTail: store.isLoadingMoreContinueWatching,
+                                    onMoveUpToHero: returnToHeroStage
                                 )
-                                .padding(.top, store.shouldShowContinueWatching ? 10 : 0)
-                                .transition(.opacity)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
                             }
+
+                            HomePosterShelfView(
+                                title: "热门条目",
+                                items: store.trendingItems,
+                                isLoading: store.isLoadingTrending,
+                                availableWidth: proxy.size.width,
+                                focusedItemID: $focusedTrendingID,
+                                openAnimeDetail: openAnimeDetail,
+                                onItemAppear: { item in
+                                    Task {
+                                        await store.loadMoreTrendingIfNeeded(currentItem: item)
+                                    }
+                                },
+                                showsLoadingTail: store.isLoadingMoreTrending,
+                                isTopmostSection: !store.shouldShowContinueWatching,
+                                onMoveUpToHero: returnToHeroStage
+                            )
+                            .padding(.top, store.shouldShowContinueWatching ? 10 : 0)
+                            .transition(.opacity)
                         }
-                        .frame(width: proxy.size.width, alignment: .leading)
-                        .padding(.bottom, 80)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                        // Use the raw vertical content offset so the hero starts fully visible
-                        // even when SwiftUI restores scroll insets during app relaunch.
-                        max(0, geometry.contentOffset.y)
-                    } action: { _, newValue in
-                        scrollOffset = newValue
-                    }
-                    .background(alignment: .bottom) {
-                        LinearGradient(
-                            colors: [
-                                .clear,
-                                .black.opacity(0.18),
-                                .black.opacity(0.42)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(width: proxy.size.width, height: proxy.size.height * 0.48)
-                        .allowsHitTesting(false)
-                    }
-                    .ignoresSafeArea()
-                    .onAppear {
-                        resetInitialScrollPosition(using: scrollProxy)
-                    }
-                    .onChange(of: heroStore.isLoading) { _, isLoading in
-                        guard !isLoading else { return }
-                        resetInitialScrollPosition(using: scrollProxy, force: true)
-                    }
-                    .onChange(of: store.isLoadingTrending) { _, isLoading in
-                        guard !isLoading else { return }
-                        resetInitialScrollPosition(using: scrollProxy, force: true)
+                    .frame(width: proxy.size.width, alignment: .leading)
+                    .padding(.bottom, 80)
+                    .background(VerticalScrollViewInteractionBridge(isEnabled: stage == .browse))
+                }
+                .scrollPosition($verticalScrollPosition)
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    max(0, geometry.contentOffset.y)
+                } action: { _, newValue in
+                    if stage == .browse {
+                        browseScrollOffset = newValue
                     }
                 }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .offset(y: metrics.browseStageOffset(for: stage))
+                .animation(stageTransitionAnimation, value: stage)
+
+                // Layer 3: Hero overlay stage (title, description, action buttons)
+                ZStack(alignment: .bottomLeading) {
+                    if let item = heroStore.currentItem {
+                        let epStatus = heroStore.watchingStatusBySubjectID[item.id]
+                        let isWatching = (heroStore.currentProfile?.isAuthenticated == true) && (epStatus != nil)
+                        let playTitle: String = {
+                            if let epStatus, epStatus > 0 {
+                                return "第\(epStatus + 1)集"
+                            }
+                            return "立即播放"
+                        }()
+                        let itemDescription = heroStore.displayDescription(for: item)
+
+                        HomeHeroOverlayView(
+                            item: item,
+                            itemCount: heroStore.items.count,
+                            selection: heroStore.selection,
+                            isWatching: isWatching,
+                            playTitle: playTitle,
+                            description: itemDescription,
+                            onPlay: { handleHeroPlay(for: item) },
+                            onToggleWatching: { handleHeroToggleWatching(for: item) },
+                            openAnimeDetail: openAnimeDetail,
+                            onMoveToPrevious: {
+                                heroStore.moveSelection(by: -1)
+                            },
+                            onMoveToNext: {
+                                heroStore.moveSelection(by: 1)
+                            },
+                            onMoveDown: enterBrowseStage,
+                            isPreviousTriggerEnabled: stage == .hero && !isPreviousTriggerSuppressed,
+                            focusedButton: $focusedHeroButton,
+                            defaultFocusScope: heroFocusScope,
+                            preferredFocusTarget: preferredHeroFocusTarget,
+                            onActionFocused: rememberHeroActionFocused,
+                            onFocusChange: { isHeroFocused = $0 },
+                            prefersDefaultFocus: stage == .hero
+                        )
+                        .frame(maxWidth: proxy.size.width * 0.58, alignment: .leading)
+                        .padding(.leading, 80)
+                        .focusScope(heroFocusScope)
+                        .focusSection()
+                        .transition(.opacity.combined(with: .move(edge: .leading)))
+                    }
+                }
+                .frame(height: metrics.heroOverlayHeight, alignment: .bottomLeading)
+                .frame(width: proxy.size.width, alignment: .bottomLeading)
+                .offset(y: metrics.heroOverlayOffset(for: stage))
+                .animation(stageTransitionAnimation, value: stage)
+                .disabled(stage != .hero)
+                .allowsHitTesting(stage == .hero)
             }
-            .ignoresSafeArea()
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            .clipped()
         }
         .background(Color.black.ignoresSafeArea())
         .ignoresSafeArea()
+        .toolbar(shouldLockSidebar ? .hidden : .automatic, for: .navigationBar)
         .onAppear {
+            if !hasAppearedOnce {
+                hasAppearedOnce = true
+                stage = .hero
+                browseScrollOffset = 0
+                verticalScrollPosition.scrollTo(y: 0)
+                if !heroStore.isLoading {
+                    scheduleHeroFocus()
+                }
+            }
+            syncSidebarLockState()
             guard loadTask == nil else { return }
             loadTask = Task {
                 async let heroTask: () = heroStore.loadIfNeeded(database: database)
@@ -463,6 +570,42 @@ struct HomeView: View {
                     loadTask = nil
                 }
             }
+        }
+        .onDisappear {
+            stageFocusTask?.cancel()
+            isSidebarTransitionLocked = false
+            isSidebarRevealLocked = false
+        }
+        .onChange(of: columnVisibility) { _, newVisibility in
+            if shouldLockSidebar && newVisibility != .detailOnly {
+                columnVisibility = .detailOnly
+            }
+        }
+        .onExitCommand {
+            if stage == .browse {
+                returnToHeroStage()
+            } else if !shouldLockSidebar {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    columnVisibility = .all
+                }
+            }
+        }
+        .onChange(of: heroStore.isLoading) { _, isLoading in
+            guard !isLoading, stage == .hero, focusedHeroButton == nil else { return }
+            scheduleHeroFocus()
+        }
+        .onChange(of: focusedContinueWatchingID) { _, newID in
+            guard let newID else { return }
+            lastFocusedContinueWatchingID = newID
+            if stage == .browse && browseScrollOffset > 1 {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.90)) {
+                    verticalScrollPosition.scrollTo(y: 0)
+                }
+            }
+        }
+        .onChange(of: focusedTrendingID) { _, newID in
+            guard let newID else { return }
+            lastFocusedTrendingID = newID
         }
         .onChange(of: continueWatchingRefreshToken) { _, _ in
             Task {
@@ -478,53 +621,133 @@ struct HomeView: View {
         }
     }
 
-    private func heroVerticalOffset(scrollOffset: CGFloat, heroHeight: CGFloat) -> CGFloat {
-        let firstStageDistance = heroHeight * 0.24
-        let secondStageDistance = heroHeight * 0.16
-        let firstStageTarget = heroHeight * 0.9
-
-        if scrollOffset <= firstStageDistance {
-            let progress = firstStageDistance == 0 ? 0 : scrollOffset / firstStageDistance
-            return -firstStageTarget * progress
+    private func syncSidebarLockState() {
+        let shouldLock = shouldLockSidebar
+        if isSidebarRevealLocked != shouldLock {
+            isSidebarRevealLocked = shouldLock
         }
-
-        let remaining = min(scrollOffset - firstStageDistance, secondStageDistance)
-        let secondProgress = secondStageDistance == 0 ? 0 : remaining / secondStageDistance
-        let secondStageTarget = heroHeight - firstStageTarget
-        return -(firstStageTarget + secondStageTarget * secondProgress)
+        if shouldLock && columnVisibility != .detailOnly {
+            columnVisibility = .detailOnly
+        }
     }
 
-    private func resetInitialScrollPosition(using proxy: ScrollViewProxy, force: Bool = false) {
-        guard force || !didResetInitialScroll else { return }
-        didResetInitialScroll = true
-        scrollOffset = 0
-
-        Task { @MainActor in
+    private func enterBrowseStage() {
+        guard stage == .hero, hasBrowseContent else { return }
+        stageFocusTask?.cancel()
+        if let currentButton = focusedHeroButton, currentButton != .previousTrigger {
+            preferredHeroFocusTarget = currentButton
+        }
+        isPreviousTriggerSuppressed = true
+        isSidebarTransitionLocked = true
+        syncSidebarLockState()
+        focusedHeroButton = nil
+        browseScrollOffset = 0
+        verticalScrollPosition.scrollTo(y: 0)
+        withAnimation(stageTransitionAnimation) {
+            stage = .browse
+        }
+        stageFocusTask = Task { @MainActor in
             await Task.yield()
-            jumpToHeroTop(using: proxy)
-
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            jumpToHeroTop(using: proxy)
+            guard !Task.isCancelled, stage == .browse else { return }
+            focusTopmostBrowseItem()
+            verticalScrollPosition.scrollTo(y: 0)
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, stage == .browse else { return }
+            if !isAnyBrowseItemFocused {
+                focusTopmostBrowseItem()
+            }
+            if browseScrollOffset > 1 {
+                verticalScrollPosition.scrollTo(y: 0)
+            }
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled, stage == .browse else { return }
+            if !isAnyBrowseItemFocused {
+                focusTopmostBrowseItem()
+            }
+            stageFocusTask = nil
         }
     }
 
-    private func jumpToHeroTop(using proxy: ScrollViewProxy) {
-        var transaction = Transaction()
-        transaction.animation = nil
-
-        withTransaction(transaction) {
-            proxy.scrollTo(ScrollTarget.heroTop, anchor: .top)
-            scrollOffset = 0
+    private func focusTopmostBrowseItem() {
+        if store.shouldShowContinueWatching && !store.continueWatchingItems.isEmpty {
+            if let lastID = lastFocusedContinueWatchingID,
+               store.continueWatchingItems.contains(where: { $0.id == lastID }) {
+                focusedContinueWatchingID = lastID
+            } else {
+                focusedContinueWatchingID = store.continueWatchingItems.first?.id
+            }
+        } else if !store.trendingItems.isEmpty {
+            if let lastID = lastFocusedTrendingID,
+               store.trendingItems.contains(where: { $0.id == lastID }) {
+                focusedTrendingID = lastID
+            } else {
+                focusedTrendingID = store.trendingItems.first?.id
+            }
         }
-        resetHeroFocus()
     }
 
-    private func resetHeroFocus() {
-        guard !isHeroFocused else { return }
-        heroDefaultFocusTask?.cancel()
-        heroDefaultFocusTask = Task { @MainActor in
+    private func returnToHeroStage() {
+        guard stage == .browse else { return }
+        stageFocusTask?.cancel()
+        if let currentContinueID = focusedContinueWatchingID {
+            lastFocusedContinueWatchingID = currentContinueID
+        }
+        if let currentTrendingID = focusedTrendingID {
+            lastFocusedTrendingID = currentTrendingID
+        }
+        isPreviousTriggerSuppressed = true
+        isSidebarTransitionLocked = true
+        syncSidebarLockState()
+        verticalScrollPosition.scrollTo(y: 0)
+        withAnimation(stageTransitionAnimation) {
+            browseScrollOffset = 0
+            stage = .hero
+            focusedContinueWatchingID = nil
+            focusedTrendingID = nil
+            focusedHeroButton = preferredHeroFocusTarget
+        }
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, stage == .hero else { return }
+            if focusedHeroButton == nil {
+                focusedHeroButton = preferredHeroFocusTarget
+            }
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, stage == .hero else { return }
+            if focusedHeroButton == nil {
+                focusedHeroButton = preferredHeroFocusTarget
+            }
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, stage == .hero else { return }
+            if focusedHeroButton == nil {
+                focusedHeroButton = preferredHeroFocusTarget
+            }
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, stage == .hero else { return }
+            isPreviousTriggerSuppressed = false
+            isSidebarTransitionLocked = false
+            syncSidebarLockState()
+            stageFocusTask = nil
+        }
+    }
+
+    private func scheduleHeroFocus() {
+        guard stage == .hero, !isHeroFocused else { return }
+        stageFocusTask?.cancel()
+        stageFocusTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, stage == .hero, focusedHeroButton == nil else { return }
+            focusedHeroButton = preferredHeroFocusTarget
             resetFocus(in: heroFocusScope)
-            heroDefaultFocusTask = nil
+            try? await Task.sleep(for: .milliseconds(70))
+            guard !Task.isCancelled, stage == .hero else { return }
+            if focusedHeroButton == nil {
+                focusedHeroButton = preferredHeroFocusTarget
+            }
+            isPreviousTriggerSuppressed = false
+            isSidebarTransitionLocked = false
+            syncSidebarLockState()
+            stageFocusTask = nil
         }
     }
 
@@ -619,6 +842,9 @@ private struct HomeHeroOverlayView: View {
     let openAnimeDetail: (Int) -> Void
     let onMoveToPrevious: () -> Void
     let onMoveToNext: () -> Void
+    var onMoveDown: () -> Void = {}
+    var isPreviousTriggerEnabled: Bool = true
+    var focusedButton: FocusState<HeroActionButtonFocus?>.Binding
     let defaultFocusScope: Namespace.ID
     let preferredFocusTarget: HeroActionButtonFocus
     let onActionFocused: (HeroActionButtonFocus) -> Void
@@ -654,6 +880,7 @@ private struct HomeHeroOverlayView: View {
             }
 
             ActionButtonsView(
+                focusedButton: focusedButton,
                 anime: item,
                 playTitle: playTitle,
                 onPlay: onPlay,
@@ -662,6 +889,8 @@ private struct HomeHeroOverlayView: View {
                 openAnimeDetail: openAnimeDetail,
                 onMoveToPrevious: onMoveToPrevious,
                 onMoveToNext: onMoveToNext,
+                onMoveDown: onMoveDown,
+                isPreviousTriggerEnabled: isPreviousTriggerEnabled,
                 defaultFocusScope: defaultFocusScope,
                 preferredFocusTarget: preferredFocusTarget,
                 onActionFocused: onActionFocused,
@@ -678,11 +907,13 @@ private struct HomePosterShelfView: View {
     let items: [HomePosterItem]
     let isLoading: Bool
     let availableWidth: CGFloat
+    var focusedItemID: FocusState<Int?>.Binding
     let openAnimeDetail: (Int) -> Void
     var onItemAppear: ((HomePosterItem) -> Void)?
     var showsLoadingTail = false
+    var isTopmostSection = false
+    var onMoveUpToHero: () -> Void = {}
 
-    @FocusState private var focusedItemID: Int?
     @State private var scrolledItemID: Int?
     @State private var manualLeadingItemID: Int?
     @State private var isTitleLifted: Bool = false
@@ -722,9 +953,12 @@ private struct HomePosterShelfView: View {
                 items: items,
                 isLoading: isLoading,
                 availableWidth: availableWidth,
+                focusedItemID: focusedItemID,
                 openAnimeDetail: openAnimeDetail,
                 onItemAppear: onItemAppear,
-                showsLoadingTail: showsLoadingTail
+                showsLoadingTail: showsLoadingTail,
+                isTopmostSection: isTopmostSection,
+                onMoveUpToHero: onMoveUpToHero
             )
         } else {
             VStack(alignment: .leading, spacing: 18) {
@@ -742,12 +976,18 @@ private struct HomePosterShelfView: View {
                                 HomePosterSkeletonCard()
                             }
                         } else {
-                            ForEach(items) { item in
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                                 HomePosterCard(item: item) {
                                     openAnimeDetail(item.id)
                                 }
                                 .id(item.id)
-                                .focused($focusedItemID, equals: item.id)
+                                .accessibilityIdentifier("home_continue_card_\(index)")
+                                .focused(focusedItemID, equals: item.id)
+                                .onMoveCommand { direction in
+                                    if direction == .up {
+                                        onMoveUpToHero()
+                                    }
+                                }
                                 .onAppear {
                                     onItemAppear?(item)
                                 }
@@ -769,15 +1009,15 @@ private struct HomePosterShelfView: View {
                 .onChange(of: scrolledItemID) { _, newScrolledID in
                     guard let newScrolledID else { return }
                     manualLeadingItemID = newScrolledID
-                    updateTitleLiftState(for: focusedItemID)
+                    updateTitleLiftState(for: focusedItemID.wrappedValue)
                 }
-                .onChange(of: focusedItemID) { _, newID in
+                .onChange(of: focusedItemID.wrappedValue) { _, newID in
                     if let newID {
                         updateTitleLiftState(for: newID)
                     } else {
                         Task {
                             try? await Task.sleep(nanoseconds: 50_000_000)
-                            if focusedItemID == nil && isTitleLifted {
+                            if focusedItemID.wrappedValue == nil && isTitleLifted {
                                 isTitleLifted = false
                             }
                         }
@@ -786,6 +1026,11 @@ private struct HomePosterShelfView: View {
             }
             .padding(.top, 20)
             .focusSection()
+            .onMoveCommand { direction in
+                if direction == .up {
+                    onMoveUpToHero()
+                }
+            }
         }
     }
 }
@@ -795,11 +1040,13 @@ private struct HomePosterGridSection: View {
     let items: [HomePosterItem]
     let isLoading: Bool
     let availableWidth: CGFloat
+    var focusedItemID: FocusState<Int?>.Binding
     let openAnimeDetail: (Int) -> Void
     var onItemAppear: ((HomePosterItem) -> Void)?
     var showsLoadingTail = false
+    var isTopmostSection = false
+    var onMoveUpToHero: () -> Void = {}
 
-    @FocusState private var focusedItemID: Int?
     @State private var isTitleLifted: Bool = false
 
     private let columnCount = 6
@@ -832,7 +1079,7 @@ private struct HomePosterGridSection: View {
         .frame(width: availableWidth, alignment: .leading)
         .padding(.top, 50)
         .focusSection()
-        .onChange(of: focusedItemID) { _, newID in
+        .onChange(of: focusedItemID.wrappedValue) { _, newID in
             if let newID {
                 let isUnder = (newID == items.first?.id)
                 if isTitleLifted != isUnder {
@@ -841,7 +1088,7 @@ private struct HomePosterGridSection: View {
             } else {
                 Task {
                     try? await Task.sleep(nanoseconds: 50_000_000)
-                    if focusedItemID == nil && isTitleLifted {
+                    if focusedItemID.wrappedValue == nil && isTitleLifted {
                         isTitleLifted = false
                     }
                 }
@@ -874,7 +1121,13 @@ private struct HomePosterGridSection: View {
                 openAnimeDetail(item.id)
             }
             .id(item.id)
-            .focused($focusedItemID, equals: item.id)
+            .accessibilityIdentifier("home_trending_card_\(index)")
+            .focused(focusedItemID, equals: item.id)
+            .onMoveCommand { direction in
+                if isTopmostSection && index < columnCount && direction == .up {
+                    onMoveUpToHero()
+                }
+            }
             .onAppear {
                 onItemAppear?(item)
             }

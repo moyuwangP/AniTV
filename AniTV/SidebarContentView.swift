@@ -613,6 +613,8 @@ private struct SidebarDetailView: View {
                 )
             case .home:
                 HomeView(
+                    columnVisibility: $columnVisibility,
+                    isSidebarRevealLocked: $isSidebarRevealLocked,
                     openAnimeDetail: openAnimeDetail,
                     continueWatchingRefreshToken: homeContinueWatchingRefreshToken,
                     openEpisodePlayer: openEpisodePlayer

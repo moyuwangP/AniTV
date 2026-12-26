@@ -17,29 +17,27 @@ enum HeroActionButtonFocus: Hashable {
 
 struct HeroCardView: View {
     let item: AnimeSubject
+    let size: CGSize
 
     private var isTMDB: Bool {
         item.backdrop?.host?.contains("tmdb.org") == true
     }
 
     var body: some View {
-        ZStack {
-            KFImage(item.backdrop)
-                .setProcessor(isTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
-                .resizable()
-                .placeholder {
-                    Color.gray.opacity(0.3)
-                }
-                .aspectRatio(contentMode: .fill)
-                .ignoresSafeArea()
-                .clipped()
-        }
-        .ignoresSafeArea()
+        KFImage(item.backdrop)
+            .setProcessor(isTMDB ? DefaultImageProcessor.default : BGMBackdropCropProcessor.default)
+            .resizable()
+            .placeholder {
+                Color.gray.opacity(0.3)
+            }
+            .aspectRatio(contentMode: .fill)
+            .frame(width: size.width, height: size.height)
+            .clipped()
     }
 }
 
 struct ActionButtonsView: View {
-    @FocusState private var focusedButton: HeroActionButtonFocus?
+    var focusedButton: FocusState<HeroActionButtonFocus?>.Binding
     @State private var lastMoveTime: Date = .distantPast
 
     var anime: AnimeSubject
@@ -50,6 +48,8 @@ struct ActionButtonsView: View {
     let openAnimeDetail: (Int) -> Void
     let onMoveToPrevious: () -> Void
     let onMoveToNext: () -> Void
+    var onMoveDown: () -> Void = {}
+    var isPreviousTriggerEnabled: Bool = true
     var defaultFocusScope: Namespace.ID?
     var preferredFocusTarget: HeroActionButtonFocus = .play
     var onActionFocused: (HeroActionButtonFocus) -> Void = { _ in }
@@ -59,30 +59,33 @@ struct ActionButtonsView: View {
     var body: some View {
         HStack(spacing: 0) {
             InvisibleFocusTriggerButton(
-                focusedButton: $focusedButton,
+                focusedButton: focusedButton,
                 focusTarget: .previousTrigger,
                 defaultFocusScope: defaultFocusScope
             )
             .frame(width: 44, height: 80)
+            .disabled(!isPreviousTriggerEnabled || focusedButton.wrappedValue != .play)
 
             HStack(spacing: 20) {
                 UnifiedActionButton(
                     title: playTitle,
                     systemImage: "play.fill",
                     action: onPlay,
-                    focusedButton: $focusedButton,
+                    focusedButton: focusedButton,
                     focusTarget: .play,
                     defaultFocusScope: defaultFocusScope,
-                    prefersDefaultFocus: prefersDefaultFocus && preferredFocusTarget == .play
+                    prefersDefaultFocus: prefersDefaultFocus && preferredFocusTarget == .play,
+                    onMoveDown: onMoveDown
                 )
 
                 CircleActionButton(
                     systemImage: isWatching ? "checkmark" : "plus",
                     action: onToggleWatching,
-                    focusedButton: $focusedButton,
+                    focusedButton: focusedButton,
                     focusTarget: .favorite,
                     defaultFocusScope: defaultFocusScope,
-                    prefersDefaultFocus: prefersDefaultFocus && preferredFocusTarget == .favorite
+                    prefersDefaultFocus: prefersDefaultFocus && preferredFocusTarget == .favorite,
+                    onMoveDown: onMoveDown
                 )
                 
                 CircleNavigationButton(
@@ -90,37 +93,43 @@ struct ActionButtonsView: View {
                     onActivate: {
                         openAnimeDetail(anime.id)
                     },
-                    focusedButton: $focusedButton,
+                    focusedButton: focusedButton,
                     focusTarget: .info,
                     defaultFocusScope: defaultFocusScope,
                     prefersDefaultFocus: prefersDefaultFocus && preferredFocusTarget == .info,
                     onMoveRight: {
                         onMoveToNext()
                         DispatchQueue.main.async {
-                            focusedButton = .info
+                            focusedButton.wrappedValue = .info
                         }
-                    }
+                    },
+                    onMoveDown: onMoveDown
                 )
             }
         }
         .padding(.leading, -44)
         .padding()
         .focusSection()
-        .onAppear {
-            onFocusChange(focusedButton != nil)
+        .onMoveCommand { direction in
+            if direction == .down {
+                onMoveDown()
+            }
         }
-        .onChange(of: focusedButton) { oldValue, newValue in
+        .onAppear {
+            onFocusChange(focusedButton.wrappedValue != nil)
+        }
+        .onChange(of: focusedButton.wrappedValue) { oldValue, newValue in
             onFocusChange(newValue != nil)
             guard let newValue else { return }
 
             if newValue == .previousTrigger {
                 let now = Date()
-                if oldValue == .play, now.timeIntervalSince(lastMoveTime) > 0.35 {
+                if isPreviousTriggerEnabled, oldValue == .play, now.timeIntervalSince(lastMoveTime) > 0.35 {
                     lastMoveTime = now
                     onMoveToPrevious()
                 }
                 DispatchQueue.main.async {
-                    focusedButton = .play
+                    focusedButton.wrappedValue = .play
                 }
             } else {
                 onActionFocused(newValue)
@@ -164,6 +173,7 @@ struct UnifiedActionButton: View {
     fileprivate let focusTarget: HeroActionButtonFocus
     var defaultFocusScope: Namespace.ID?
     var prefersDefaultFocus = false
+    var onMoveDown: (() -> Void)? = nil
 
     var body: some View {
         let button = Button(action: action) {
@@ -188,7 +198,13 @@ struct UnifiedActionButton: View {
             .cornerRadius(50)
         }
         .buttonStyle(CleanButtonStyle())   // 🎯 使用自定义样式
+        .accessibilityIdentifier("home_hero_play_button")
         .focused(focusedButton, equals: focusTarget)
+        .onMoveCommand { direction in
+            if direction == .down {
+                onMoveDown?()
+            }
+        }
 
         if let defaultFocusScope {
             button.prefersDefaultFocus(prefersDefaultFocus, in: defaultFocusScope)
@@ -221,6 +237,7 @@ struct CircleActionButton: View {
     fileprivate let focusTarget: HeroActionButtonFocus
     var defaultFocusScope: Namespace.ID?
     var prefersDefaultFocus = false
+    var onMoveDown: (() -> Void)? = nil
 
     var body: some View {
         let button = Button(action: action) {
@@ -236,6 +253,11 @@ struct CircleActionButton: View {
         }
         .buttonStyle(CleanButtonStyle()) // 核心：干掉系统缩放
         .focused(focusedButton, equals: focusTarget)
+        .onMoveCommand { direction in
+            if direction == .down {
+                onMoveDown?()
+            }
+        }
 
         if let defaultFocusScope {
             button.prefersDefaultFocus(prefersDefaultFocus, in: defaultFocusScope)
@@ -257,6 +279,7 @@ struct CircleNavigationButton: View {
     var defaultFocusScope: Namespace.ID?
     var prefersDefaultFocus = false
     var onMoveRight: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
     
     var body: some View {
         let button = Button(action: onActivate) {
@@ -273,8 +296,13 @@ struct CircleNavigationButton: View {
         .buttonStyle(CleanButtonStyle())
         .focused(focusedButton, equals: focusTarget)
         .onMoveCommand { direction in
-            if direction == .right {
+            switch direction {
+            case .right:
                 onMoveRight?()
+            case .down:
+                onMoveDown?()
+            default:
+                break
             }
         }
 
@@ -303,7 +331,7 @@ struct NewArrivalPill: View {
 }
 
 #Preview {
-    HeroCardView(item: AnimeSubject.mock)
+    HeroCardView(item: AnimeSubject.mock, size: CGSize(width: 1920, height: 1080))
 }
 
 extension AnimeSubject {

@@ -264,6 +264,7 @@ final class HeroCarouselStore: ObservableObject {
 }
 
 struct HeroCarouselView: View {
+    let size: CGSize
     let openAnimeDetail: (Int) -> Void
     var isCarouselActive: Bool = false
     @ObservedObject private var store = HeroCarouselStore.shared
@@ -298,23 +299,24 @@ struct HeroCarouselView: View {
             } else if store.items.isEmpty {
                 Text("暂无推荐内容")
             } else {
-                GeometryReader { _ in
-                    ZStack(alignment: .bottomLeading) {
-                        if let currentItem = store.currentItem {
-                            HeroCardView(item: currentItem)
-                                .id(currentItem.id)
-                                .transition(
-                                    .asymmetric(
-                                        insertion: .move(edge: store.insertionEdge).combined(with: .opacity),
-                                        removal: .move(edge: store.removalEdge).combined(with: .opacity)
-                                    )
+                ZStack(alignment: .bottomLeading) {
+                    if let currentItem = store.currentItem {
+                        HeroCardView(item: currentItem, size: size)
+                            .id(currentItem.id)
+                            .transition(
+                                .asymmetric(
+                                    insertion: .move(edge: store.insertionEdge).combined(with: .opacity),
+                                    removal: .opacity
                                 )
-                        }
+                            )
                     }
                 }
+                .frame(width: size.width, height: size.height)
+                .clipped()
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: size.width, height: size.height)
+        .clipped()
         .task { await store.loadIfNeeded(database: database) }
         .task(id: "\(isCarouselActive)-\(store.selection)") {
             guard isCarouselActive else { return }
@@ -331,6 +333,6 @@ struct HeroCarouselView: View {
     }
 }
 #Preview {
-    HeroCarouselView(openAnimeDetail: { _ in })
+    HeroCarouselView(size: CGSize(width: 1920, height: 1080), openAnimeDetail: { _ in })
         .zIndex(0)
 }

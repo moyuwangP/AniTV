@@ -777,6 +777,116 @@ final class AniTVUITests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testHomeHeroParallaxAndStageNavigation() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // Handle OOBE if simulator has no profile yet
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.buttons["home_hero_play_button"].exists || app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        let playButton = app.buttons["home_hero_play_button"].firstMatch
+        let continue0 = app.buttons["home_continue_card_0"].firstMatch
+        let trending0 = app.buttons["home_trending_card_0"].firstMatch
+
+        XCTAssertTrue(playButton.waitForExistence(timeout: 25), "Expected Home Hero play button to appear")
+        let browseReadyDeadline = Date().addingTimeInterval(25)
+        while Date() < browseReadyDeadline {
+            if continue0.exists || trending0.exists {
+                break
+            }
+            usleep(250_000)
+        }
+        let hasContinueWatching = continue0.exists
+        let topCard = hasContinueWatching ? continue0 : trending0
+        XCTAssertTrue(topCard.exists, "Expected at least one browse shelf card to load on Home")
+
+        // Ensure Hero play button holds initial focus
+        if !isFocused(playButton) {
+            focusElement(playButton, direction: .down, maxSteps: 4)
+        }
+        usleep(900_000)
+        XCTAssertTrue(isFocused(playButton), "Expected Home Hero play button to hold initial focus")
+        let initialPlayLabel = playButton.label
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_home_1_hero.png")
+        )
+
+        // First Down -> Browse top (Hero backdrop bottom edge peeks just above indicator)
+        remote.press(.down)
+        usleep(900_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_home_2_browse_top.png")
+        )
+        XCTAssertFalse(isFocused(playButton), "Expected Hero play button to lose focus after moving down")
+        XCTAssertTrue(isFocused(topCard), "Expected topmost browse card to gain focus on first Down")
+        XCTAssertFalse(app.buttons["设置"].exists && app.buttons["设置"].isHittable, "Expected sidebar NOT to be revealed in browse stage")
+
+        // Critical regression check: Pressing UP directly from Card #0 must return to Hero WITHOUT pulling out the sidebar
+        remote.press(.up)
+        usleep(950_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_home_3_back_to_hero.png")
+        )
+        XCTAssertFalse(app.buttons["设置"].exists && app.buttons["设置"].isHittable, "Expected UP from Card #0 NOT to pull out the sidebar")
+        XCTAssertTrue(isFocused(playButton), "Expected UP from Card #0 to return focus to Hero play button")
+        XCTAssertEqual(playButton.label, initialPlayLabel, "Expected returning to Hero not to accidentally switch carousel slides")
+
+        // Down again, move right 3 times (if cards exist), and verify UP returns straight to Hero playButton without pulling out sidebar
+        remote.press(.down)
+        usleep(900_000)
+        let card3 = app.buttons[hasContinueWatching ? "home_continue_card_3" : "home_trending_card_3"].firstMatch
+        if card3.exists {
+            for _ in 0..<3 {
+                remote.press(.right)
+                usleep(260_000)
+            }
+            usleep(350_000)
+        }
+        remote.press(.up)
+        usleep(950_000)
+        XCTAssertFalse(app.buttons["设置"].exists && app.buttons["设置"].isHittable, "Expected UP from scrolled shelf NOT to pull out the sidebar")
+        XCTAssertTrue(isFocused(playButton), "Expected UP from topmost browse shelf to return focus to Hero play button")
+        XCTAssertEqual(playButton.label, initialPlayLabel, "Expected returning to Hero from scrolled shelf not to accidentally switch carousel slides")
+
+        // Down -> Browse top -> Down again to Trending (if Continue Watching exists) -> verify full dismissal & return
+        remote.press(.down)
+        usleep(900_000)
+
+        if hasContinueWatching && trending0.exists {
+            remote.press(.down)
+            usleep(900_000)
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(
+                to: URL(fileURLWithPath: "/tmp/anitv_home_4_trending.png")
+            )
+            XCTAssertFalse(isFocused(playButton), "Expected focus to move down into Trending")
+
+            remote.press(.up)
+            usleep(900_000)
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(
+                to: URL(fileURLWithPath: "/tmp/anitv_home_5_back_to_continue.png")
+            )
+            XCTAssertFalse(isFocused(playButton), "Expected UP from Trending to land back on Continue Watching first")
+        }
+
+        // UP from Continue Watching / top row of Trending -> back to Hero play button
+        remote.press(.up)
+        usleep(900_000)
+        XCTAssertTrue(isFocused(playButton), "Expected final UP to return focus cleanly to Hero play button")
+    }
+
     // MARK: - Navigation Helpers
 
     @MainActor
