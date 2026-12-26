@@ -15,25 +15,15 @@ struct BangumiRepository {
         let accessToken: String
     }
 
-    private struct BatchEpisodeCollectionUpdateRequest: Encodable {
-        let episodeID: [Int]
-        let type: Int
-
-        enum CodingKeys: String, CodingKey {
-            case episodeID = "episode_id"
-            case type
-        }
-    }
-
-    private struct UserSubjectCollectionModifyPayload: Encodable {
-        let type: Int?
-    }
-
-    private struct UserEpisodeCollectionModifyPayload: Encodable {
+    private struct P1CollectSubjectPayload: Encodable {
         let type: Int
     }
 
-    private enum EpisodeCollectionType {
+    private struct P1UpdateEpisodeProgressPayload: Encodable {
+        let type: Int
+    }
+
+    nonisolated private enum EpisodeCollectionType {
         static let none = 0
         static let watched = 2
     }
@@ -76,91 +66,141 @@ struct BangumiRepository {
         offset: Int = 0
     ) async throws -> UserCollectionsResponseDTO {
         let credentials = try await currentBangumiCredentials()
-        let resolvedUserID = try userIDPathComponent(userID ?? credentials.userID)
-
-        var components = URLComponents(
-            url: BangumiAPI.pub
-                .build("v0/users")
-                .appendingPathComponent(resolvedUserID)
-                .appendingPathComponent("collections"),
-            resolvingAgainstBaseURL: true
-        )
-        components?.queryItems = [
-            URLQueryItem(name: "subject_type", value: String(subjectType)),
-            URLQueryItem(name: "type", value: String(collectionType.rawValue)),
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset))
-        ]
-
-        guard let url = components?.url else {
-            throw NetworkError.invalidURL
-        }
-
-        return try await client.request(
-            UserCollectionsResponseDTO.self,
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SubjectDTO>.self,
             method: "GET",
-            url: url,
+            url: BangumiAPI.priv.build("p1/collections/subjects"),
+            queryItems: [
+                URLQueryItem(name: "subjectType", value: String(subjectType)),
+                URLQueryItem(name: "type", value: String(collectionType.rawValue)),
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
+            ],
             headers: authHeaders(accessToken: credentials.accessToken)
         )
+        let items = response.data.compactMap { $0.toUserSubjectCollectionDTO() }
+        return UserCollectionsResponseDTO(
+            data: items,
+            total: response.total,
+            limit: resolvedLimit,
+            offset: resolvedOffset
+        )
     }
-    
+
+    nonisolated static func filterEpisodesPage(
+        _ response: BgmPagedResponse<BgmP1EpisodeDTO>,
+        type: Int,
+        offset: Int
+    ) -> (episodes: [BgmP1EpisodeDTO], total: Int, rawCount: Int) {
+        let filtered = response.data.filter { $0.type == type }
+        let resolvedTotal: Int
+        if filtered.count < response.data.count {
+            resolvedTotal = offset + filtered.count
+        } else {
+            resolvedTotal = response.total
+        }
+        return (filtered, resolvedTotal, response.data.count)
+    }
+
+    nonisolated static func makeEpisodesWithCollections(
+        from response: BgmPagedResponse<BgmP1EpisodeDTO>,
+        type: Int,
+        offset: Int
+    ) -> BgmEpisodesWithCollectionsResult {
+        let page = filterEpisodesPage(response, type: type, offset: offset)
+        let episodes = page.episodes.enumerated().map { index, dto in
+            dto.toEpisodeInfo(ep: Double(offset + index + 1))
+        }
+        let collections = page.episodes.enumerated().compactMap { index, dto in
+            dto.toUserEpisodeCollectionDTO(ep: Double(offset + index + 1))
+        }
+        return BgmEpisodesWithCollectionsResult(
+            episodes: episodes,
+            total: page.total,
+            userEpisodeCollections: collections
+        )
+    }
+
+    /// 获取条目的章节列表（登录态下内嵌每集观看状态；因 p1 服务端会忽略 type=0，客户端额外按 type 过滤）
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}/episodes
+    func getEpisodesWithUserCollections(
+        type: Int = 0,
+        limit: Int = 100,
+        offset: Int = 0,
+        id: Int
+    ) async throws -> BgmEpisodesWithCollectionsResult {
+        let resolvedLimit = max(1, min(limit, 1000))
+        let resolvedOffset = max(0, offset)
+        let queryItems = [
+            URLQueryItem(name: "type", value: String(type)),
+            URLQueryItem(name: "limit", value: String(resolvedLimit)),
+            URLQueryItem(name: "offset", value: String(resolvedOffset))
+        ]
+
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1EpisodeDTO>.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/subjects/\(id)/episodes"),
+            queryItems: queryItems,
+            headers: await optionalAuthHeaders()
+        )
+        return Self.makeEpisodesWithCollections(from: response, type: type, offset: resolvedOffset)
+    }
+
     func getEpisodes(
         type: Int = 0,
         limit: Int = 100,
         offset: Int = 0,
         id: Int
     ) async throws -> BgmPagedResponse<BgmEpisodeInfo> {
-        let queryItems = [
-            URLQueryItem(name: "type", value: String(type)),
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset)),
-            URLQueryItem(name: "subject_id", value: String(id))
-        ]
-        
-        return try await client.request(
-            BgmPagedResponse<BgmEpisodeInfo>.self,
-            method: "GET",
-            url: BangumiAPI.pub.build("v0/episodes"),
-            queryItems: queryItems,
-            headers: await optionalAuthHeaders()
+        let result = try await getEpisodesWithUserCollections(
+            type: type,
+            limit: limit,
+            offset: offset,
+            id: id
         )
+        return BgmPagedResponse(data: result.episodes, total: result.total)
     }
 
     func fetchUserEpisodeCollections(
         subjectID: Int,
+        type: Int = 0,
         userID: Int? = nil
     ) async throws -> [BgmUserEpisodeCollectionDTO] {
         let credentials = try await currentBangumiCredentials()
-
-        let url = BangumiAPI.pub
-            .build("v0/users")
-            .appendingPathComponent("-")
-            .appendingPathComponent("collections")
-            .appendingPathComponent(String(subjectID))
-            .appendingPathComponent("episodes")
+        let url = BangumiAPI.priv.build("p1/subjects/\(subjectID)/episodes")
 
         let pageSize = 1000
         var offset = 0
         var collections: [BgmUserEpisodeCollectionDTO] = []
+        var fetchedCount = 0
         var total = Int.max
 
         repeat {
             let response = try await client.request(
-                BgmPagedResponse<BgmUserEpisodeCollectionDTO>.self,
+                BgmPagedResponse<BgmP1EpisodeDTO>.self,
                 method: "GET",
                 url: url,
                 queryItems: [
+                    URLQueryItem(name: "type", value: String(type)),
                     URLQueryItem(name: "limit", value: String(pageSize)),
                     URLQueryItem(name: "offset", value: String(offset))
                 ],
                 headers: authHeaders(accessToken: credentials.accessToken)
             )
-            collections.append(contentsOf: response.data)
+            let page = Self.filterEpisodesPage(response, type: type, offset: offset)
+            let pageOffset = offset
+            collections.append(contentsOf: page.episodes.enumerated().compactMap { index, dto in
+                dto.toUserEpisodeCollectionDTO(ep: Double(pageOffset + index + 1))
+            })
+            fetchedCount += page.rawCount
             total = response.total
-            offset += response.data.count
+            offset += page.rawCount
 
-            guard !response.data.isEmpty else { break }
-        } while collections.count < total
+            guard page.rawCount > 0, page.episodes.count == page.rawCount else { break }
+        } while fetchedCount < total
 
         return collections
     }
@@ -172,7 +212,7 @@ struct BangumiRepository {
         var total = Int.max
 
         repeat {
-            let response = try await getEpisodes(limit: pageSize, offset: offset, id: subjectID)
+            let response = try await getEpisodes(type: 0, limit: pageSize, offset: offset, id: subjectID)
             episodes.append(contentsOf: response.data)
             total = response.total
             offset += response.data.count
@@ -200,6 +240,12 @@ struct BangumiRepository {
 
         guard episodeIDs.isSubset(of: watchedEpisodeIDs) else { return }
 
+        let currentCollection = try await currentUserCollection(
+            subjectID: subjectID,
+            userID: userID
+        )
+        guard currentCollection?.type != SubjectCollectionType.collected.rawValue else { return }
+
         try await setSubjectCollectionType(
             subjectID: subjectID,
             type: SubjectCollectionType.collected.rawValue,
@@ -212,12 +258,7 @@ struct BangumiRepository {
         userID: Int? = nil
     ) async throws -> UserSubjectCollectionDTO? {
         let credentials = try await currentBangumiCredentials()
-        let resolvedUserID = try userIDPathComponent(userID ?? credentials.userID)
-        let url = BangumiAPI.pub
-            .build("v0/users")
-            .appendingPathComponent(resolvedUserID)
-            .appendingPathComponent("collections")
-            .appendingPathComponent(String(subjectID))
+        let url = BangumiAPI.priv.build("p1/subjects/\(subjectID)")
 
         let response = try await client.requestResponse(
             method: "GET",
@@ -227,7 +268,8 @@ struct BangumiRepository {
         )
         guard response.response.statusCode != 404 else { return nil }
 
-        return try JSONDecoder().decode(UserSubjectCollectionDTO.self, from: response.data)
+        let dto = try JSONDecoder().decode(BgmP1SubjectDTO.self, from: response.data)
+        return dto.toUserSubjectCollectionDTO()
     }
 
     func ensureSubjectCollectionWatchingIfNeeded(
@@ -235,25 +277,19 @@ struct BangumiRepository {
         userID: Int? = nil
     ) async throws {
         let credentials = try await currentBangumiCredentials()
-        let resolvedUserID = try userIDPathComponent(userID ?? credentials.userID)
         let currentCollection = try await currentUserCollection(
             subjectID: subjectID,
             userID: userID
         )
         guard currentCollection == nil else { return }
 
-        let url = BangumiAPI.pub
-            .build("v0/users")
-            .appendingPathComponent(resolvedUserID)
-            .appendingPathComponent("collections")
-            .appendingPathComponent(String(subjectID))
-
+        let url = BangumiAPI.priv.build("p1/collections/subjects/\(subjectID)")
         try await client.requestVoid(
-            method: "POST",
+            method: "PUT",
             url: url,
             headers: jsonAuthHeaders(accessToken: credentials.accessToken),
             body: try JSONEncoder().encode(
-                UserSubjectCollectionModifyPayload(type: SubjectCollectionType.watching.rawValue)
+                P1CollectSubjectPayload(type: SubjectCollectionType.watching.rawValue)
             )
         )
     }
@@ -264,32 +300,14 @@ struct BangumiRepository {
         userID: Int? = nil
     ) async throws {
         let credentials = try await currentBangumiCredentials()
-        let url = BangumiAPI.pub
-            .build("v0/users")
-            .appendingPathComponent("-")
-            .appendingPathComponent("collections")
-            .appendingPathComponent(String(subjectID))
-
-        let currentCollection = try await currentUserCollection(
-            subjectID: subjectID,
-            userID: userID
+        let url = BangumiAPI.priv.build("p1/collections/subjects/\(subjectID)")
+        let body = try JSONEncoder().encode(P1CollectSubjectPayload(type: type))
+        try await client.requestVoid(
+            method: "PUT",
+            url: url,
+            headers: jsonAuthHeaders(accessToken: credentials.accessToken),
+            body: body
         )
-        let body = try JSONEncoder().encode(UserSubjectCollectionModifyPayload(type: type))
-        if currentCollection == nil {
-            try await client.requestVoid(
-                method: "POST",
-                url: url,
-                headers: jsonAuthHeaders(accessToken: credentials.accessToken),
-                body: body
-            )
-        } else {
-            try await client.requestVoid(
-                method: "PATCH",
-                url: url,
-                headers: jsonAuthHeaders(accessToken: credentials.accessToken),
-                body: body
-            )
-        }
     }
 
     func markEpisodesWatched(
@@ -310,27 +328,29 @@ struct BangumiRepository {
 
         if !episodeIDsToMarkWatched.isEmpty {
             let credentials = try await currentBangumiCredentials()
-            let url = BangumiAPI.pub
-                .build("v0/users")
-                .appendingPathComponent("-")
-                .appendingPathComponent("collections")
-                .appendingPathComponent(String(subjectID))
-                .appendingPathComponent("episodes")
-
-            try await client.requestVoid(
-                method: "PATCH",
-                url: url,
-                headers: jsonAuthHeaders(accessToken: credentials.accessToken),
-                body: try JSONEncoder().encode(
-                    BatchEpisodeCollectionUpdateRequest(
-                        episodeID: episodeIDsToMarkWatched,
-                        type: EpisodeCollectionType.watched
-                    )
-                )
+            let body = try JSONEncoder().encode(
+                P1UpdateEpisodeProgressPayload(type: EpisodeCollectionType.watched)
             )
+            let headers = jsonAuthHeaders(accessToken: credentials.accessToken)
+            for episodeID in episodeIDsToMarkWatched {
+                let url = BangumiAPI.priv.build("p1/collections/episodes/\(episodeID)")
+                try await client.requestVoid(
+                    method: "PATCH",
+                    url: url,
+                    headers: headers,
+                    body: body
+                )
+            }
         }
 
         try await markSubjectCollectedIfAllEpisodesWatched(subjectID: subjectID, userID: userID)
+    }
+
+    nonisolated static func shouldUpdateEpisodeCollection(
+        currentStatus: Int?,
+        targetType: Int
+    ) -> Bool {
+        (currentStatus ?? EpisodeCollectionType.none) != targetType
     }
 
     func setEpisodeCollectionType(
@@ -339,33 +359,49 @@ struct BangumiRepository {
         userID: Int? = nil
     ) async throws {
         let credentials = try await currentBangumiCredentials()
-        let url = BangumiAPI.pub
-            .build("v0/users")
-            .appendingPathComponent("-")
-            .appendingPathComponent("collections")
-            .appendingPathComponent("-")
-            .appendingPathComponent("episodes")
-            .appendingPathComponent(String(episodeID))
+        let remoteEpisode = try await client.request(
+            BgmP1EpisodeDTO.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/episodes/\(episodeID)"),
+            headers: authHeaders(accessToken: credentials.accessToken)
+        )
+        guard Self.shouldUpdateEpisodeCollection(
+            currentStatus: remoteEpisode.collection?.status,
+            targetType: type
+        ) else {
+            return
+        }
 
+        let url = BangumiAPI.priv.build("p1/collections/episodes/\(episodeID)")
         try await client.requestVoid(
-            method: "PUT",
+            method: "PATCH",
             url: url,
             headers: jsonAuthHeaders(accessToken: credentials.accessToken),
             body: try JSONEncoder().encode(
-                UserEpisodeCollectionModifyPayload(type: type)
+                P1UpdateEpisodeProgressPayload(type: type)
             )
         )
     }
 
-    /// 获取条目详情
-    /// GET /v0/subjects/{subjectID}
-    func getSubject(subjectID: Int) async throws -> SubjectDetailDTO {
-        try await client.request(
-            SubjectDetailDTO.self,
+    /// 获取条目详情（登录态下同时返回用户收藏状态 interest）
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}
+    func getSubjectWithUserInterest(subjectID: Int) async throws -> BgmSubjectWithInterestResult {
+        let dto = try await client.request(
+            BgmP1SubjectDTO.self,
             method: "GET",
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)"),
+            url: BangumiAPI.priv.build("p1/subjects/\(subjectID)"),
             headers: await optionalAuthHeaders()
         )
+        return BgmSubjectWithInterestResult(
+            subject: dto.toSubjectDetailDTO(),
+            interest: dto.toUserSubjectCollectionDTO()
+        )
+    }
+
+    /// 获取条目详情
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}
+    func getSubject(subjectID: Int) async throws -> SubjectDetailDTO {
+        try await getSubjectWithUserInterest(subjectID: subjectID).subject
     }
 
     struct RankingFilterPayload: Encodable, Sendable {
@@ -463,8 +499,58 @@ struct BangumiRepository {
         )
     }
 
-    /// 搜索条目
-    /// POST /v0/search/subjects
+    nonisolated static func makeP1SearchSubjectsRequest(
+        keyword: String,
+        sort: BangumiSearchSort = .match,
+        types: [Int] = [2],
+        tags: [String]? = nil,
+        nsfw: Bool? = false
+    ) -> BgmP1SearchSubjectRequest {
+        let resolvedTags = (tags?.isEmpty == false) ? tags : nil
+        let resolvedRank = sort == .rank ? [">0"] : nil
+        return BgmP1SearchSubjectRequest(
+            keyword: keyword,
+            sort: sort.rawValue,
+            filter: BgmP1SearchSubjectFilter(
+                type: types.isEmpty ? nil : types,
+                tags: resolvedTags,
+                metaTags: nil,
+                date: nil,
+                rating: nil,
+                rank: resolvedRank,
+                nsfw: nsfw
+            )
+        )
+    }
+
+    nonisolated static func makeP1RankingSubjectsPayload(
+        sort: String = "rank",
+        metaTags: [String] = []
+    ) -> BgmP1SearchSubjectRequest {
+        let cleanMetaTags = metaTags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let resolvedRank = sort == "rank" ? [">0"] : nil
+        return BgmP1SearchSubjectRequest(
+            keyword: "",
+            sort: sort,
+            filter: BgmP1SearchSubjectFilter(
+                type: [2],
+                tags: nil,
+                metaTags: cleanMetaTags.isEmpty ? nil : cleanMetaTags,
+                date: nil,
+                rating: nil,
+                rank: resolvedRank,
+                nsfw: false
+            )
+        )
+    }
+
+    nonisolated static func clampedSearchSubjectsLimit(_ limit: Int) -> Int {
+        max(1, min(limit, 20))
+    }
+
+    /// 搜索条目（无日期筛选时走 p1；含 airDates 时暂保留 v0 以规避 p1 服务端 filter.date 返回空结果的问题）
     func searchSubjects(
         keyword: String,
         sort: BangumiSearchSort = .match,
@@ -475,26 +561,48 @@ struct BangumiRepository {
         limit: Int = 20,
         offset: Int = 0
     ) async throws -> BangumiSearchSubjectsResponseDTO {
-        let resolvedLimit = max(1, min(limit, 20))
+        let resolvedLimit = Self.clampedSearchSubjectsLimit(limit)
         let resolvedOffset = max(0, offset)
-        let payload = Self.makeSearchSubjectsRequest(
-            keyword: keyword,
-            sort: sort,
-            types: types,
-            tags: tags,
-            airDates: airDates,
-            nsfw: nsfw
-        )
+        let hasDateFilter = airDates?.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } == true
 
         var headers = jsonHeaders()
         if nsfw != false, let credentials = try? await currentBangumiCredentials() {
             headers = jsonAuthHeaders(accessToken: credentials.accessToken)
         }
 
-        return try await client.request(
-            BangumiSearchSubjectsResponseDTO.self,
+        if hasDateFilter {
+            let payload = Self.makeSearchSubjectsRequest(
+                keyword: keyword,
+                sort: sort,
+                types: types,
+                tags: tags,
+                airDates: airDates,
+                nsfw: nsfw
+            )
+            return try await client.request(
+                BangumiSearchSubjectsResponseDTO.self,
+                method: "POST",
+                url: BangumiAPI.pub.build("v0/search/subjects"),
+                queryItems: [
+                    URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                    URLQueryItem(name: "offset", value: String(resolvedOffset))
+                ],
+                headers: headers,
+                body: try JSONEncoder().encode(payload)
+            )
+        }
+
+        let payload = Self.makeP1SearchSubjectsRequest(
+            keyword: keyword,
+            sort: sort,
+            types: types,
+            tags: tags,
+            nsfw: nsfw
+        )
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SearchSlimSubjectDTO>.self,
             method: "POST",
-            url: BangumiAPI.pub.build("v0/search/subjects"),
+            url: BangumiAPI.priv.build("p1/search/subjects"),
             queryItems: [
                 URLQueryItem(name: "limit", value: String(resolvedLimit)),
                 URLQueryItem(name: "offset", value: String(resolvedOffset))
@@ -502,10 +610,15 @@ struct BangumiRepository {
             headers: headers,
             body: try JSONEncoder().encode(payload)
         )
+        return BangumiSearchSubjectsResponseDTO(
+            data: response.data.map { $0.toBangumiSearchSubjectDTO() },
+            total: response.total,
+            limit: resolvedLimit,
+            offset: resolvedOffset
+        )
     }
 
-    /// 动画排行榜 / 多维筛选
-    /// POST /v0/search/subjects
+    /// 动画排行榜 / 多维筛选（无日期筛选时走 p1；含 airDateConditions 时暂保留 v0 以规避 p1 服务端 filter.date 返回空结果的问题）
     func fetchRankingSubjects(
         sort: String = "rank",
         metaTags: [String] = [],
@@ -513,55 +626,181 @@ struct BangumiRepository {
         limit: Int = 24,
         offset: Int = 0
     ) async throws -> BgmPagedResponse<BgmSearchSubjectDTO> {
-        let payload = Self.makeRankingSubjectsPayload(
-            sort: sort,
-            metaTags: metaTags,
-            airDateConditions: airDateConditions
-        )
+        let resolvedOffset = max(0, offset)
+        let hasDateFilter = airDateConditions.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-        return try await client.request(
-            BgmPagedResponse<BgmSearchSubjectDTO>.self,
+        if hasDateFilter {
+            let payload = Self.makeRankingSubjectsPayload(
+                sort: sort,
+                metaTags: metaTags,
+                airDateConditions: airDateConditions
+            )
+            return try await client.request(
+                BgmPagedResponse<BgmSearchSubjectDTO>.self,
+                method: "POST",
+                url: BangumiAPI.pub.build("v0/search/subjects"),
+                queryItems: [
+                    URLQueryItem(name: "limit", value: String(limit)),
+                    URLQueryItem(name: "offset", value: String(resolvedOffset))
+                ],
+                headers: jsonHeaders(),
+                body: try JSONEncoder().encode(payload)
+            )
+        }
+
+        let resolvedLimit = max(1, min(limit, 100))
+        let payload = Self.makeP1RankingSubjectsPayload(
+            sort: sort,
+            metaTags: metaTags
+        )
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SearchSlimSubjectDTO>.self,
             method: "POST",
-            url: BangumiAPI.pub.build("v0/search/subjects"),
+            url: BangumiAPI.priv.build("p1/search/subjects"),
             queryItems: [
-                URLQueryItem(name: "limit", value: String(limit)),
-                URLQueryItem(name: "offset", value: String(offset))
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
             ],
             headers: jsonHeaders(),
             body: try JSONEncoder().encode(payload)
         )
-    }
-
-    /// 获取条目关联条目
-    /// GET /v0/subjects/{subjectID}/subjects
-    func getRelatedSubjects(subjectID: Int) async throws -> [BgmRelatedSubjectDTO] {
-        try await client.request(
-            [BgmRelatedSubjectDTO].self,
-            method: "GET",
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/subjects"),
-            headers: await optionalAuthHeaders()
+        return BgmPagedResponse(
+            data: response.data.map { $0.toBgmSearchSubjectDTO() },
+            total: response.total
         )
     }
 
-    /// 获取条目角色与声优
-    /// GET /v0/subjects/{subjectID}/characters
-    func getSubjectCharacters(subjectID: Int) async throws -> [BgmRelatedCharacterDTO] {
-        try await client.request(
-            [BgmRelatedCharacterDTO].self,
+    nonisolated static func makeRelatedSubjectsQueryItems(
+        type: Int? = 2,
+        limit: Int = 20,
+        offset: Int = 0
+    ) -> [URLQueryItem] {
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        var queryItems: [URLQueryItem] = []
+        if let type {
+            queryItems.append(URLQueryItem(name: "type", value: String(type)))
+        }
+        queryItems.append(URLQueryItem(name: "limit", value: String(resolvedLimit)))
+        queryItems.append(URLQueryItem(name: "offset", value: String(resolvedOffset)))
+        return queryItems
+    }
+
+    /// 获取条目关联条目（单页分页查询；默认仅查动画 type=2）
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}/relations
+    func getRelatedSubjects(
+        subjectID: Int,
+        type: Int? = 2,
+        limit: Int = 20,
+        offset: Int = 0
+    ) async throws -> BgmPagedResponse<BgmRelatedSubjectDTO> {
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SubjectRelationDTO>.self,
             method: "GET",
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/characters"),
+            url: BangumiAPI.priv.build("p1/subjects/\(subjectID)/relations"),
+            queryItems: Self.makeRelatedSubjectsQueryItems(type: type, limit: limit, offset: offset),
             headers: await optionalAuthHeaders()
+        )
+        return BgmPagedResponse(
+            data: response.data.map { $0.toRelatedSubjectDTO() },
+            total: response.total
         )
     }
 
-    /// 获取条目制作人员
-    /// GET /v0/subjects/{subjectID}/persons
-    func getSubjectPersons(subjectID: Int) async throws -> [BgmRelatedPersonDTO] {
-        try await client.request(
-            [BgmRelatedPersonDTO].self,
+    /// 按类型顺序（默认 2 → 1 → 3 → 4 → 6）跨类型补满一页关联条目，不做去重
+    nonisolated static func fetchRelatedSubjectsBatch(
+        cursor: BgmRelatedSubjectsCursor = BgmRelatedSubjectsCursor(),
+        pageSize: Int = 20,
+        fetchPage: (_ type: Int, _ limit: Int, _ offset: Int) async throws -> BgmPagedResponse<BgmRelatedSubjectDTO>
+    ) async throws -> BgmRelatedSubjectsBatchResult {
+        let targetCount = max(1, min(pageSize, 100))
+        var nextCursor = cursor
+        var collected: [BgmRelatedSubjectDTO] = []
+
+        while collected.count < targetCount, let currentType = nextCursor.currentType {
+            let remaining = targetCount - collected.count
+            do {
+                let response = try await fetchPage(currentType, remaining, nextCursor.offset)
+                collected.append(contentsOf: response.data)
+                nextCursor.advance(receivedCount: response.data.count, total: response.total)
+            } catch {
+                if !collected.isEmpty {
+                    return BgmRelatedSubjectsBatchResult(items: collected, nextCursor: nextCursor)
+                }
+                throw error
+            }
+        }
+
+        return BgmRelatedSubjectsBatchResult(items: collected, nextCursor: nextCursor)
+    }
+
+    /// 按 2 → 1 → 3 → 4 → 6 顺序拉取一页关联条目（默认最多 20 条）
+    func getRelatedSubjectsBatch(
+        subjectID: Int,
+        cursor: BgmRelatedSubjectsCursor = BgmRelatedSubjectsCursor(),
+        pageSize: Int = 20
+    ) async throws -> BgmRelatedSubjectsBatchResult {
+        try await Self.fetchRelatedSubjectsBatch(
+            cursor: cursor,
+            pageSize: pageSize
+        ) { type, limit, offset in
+            try await self.getRelatedSubjects(
+                subjectID: subjectID,
+                type: type,
+                limit: limit,
+                offset: offset
+            )
+        }
+    }
+
+    /// 获取条目角色与声优（单页分页查询）
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}/characters
+    func getSubjectCharacters(
+        subjectID: Int,
+        limit: Int = 20,
+        offset: Int = 0
+    ) async throws -> BgmPagedResponse<BgmRelatedCharacterDTO> {
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SubjectCharacterDTO>.self,
             method: "GET",
-            url: BangumiAPI.pub.build("v0/subjects/\(subjectID)/persons"),
+            url: BangumiAPI.priv.build("p1/subjects/\(subjectID)/characters"),
+            queryItems: [
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
+            ],
             headers: await optionalAuthHeaders()
+        )
+        return BgmPagedResponse(
+            data: response.data.map { $0.toRelatedCharacterDTO() },
+            total: response.total
+        )
+    }
+
+    /// 获取条目制作人员（按职位分组单页分页查询；offset 须按 rawCount 递增而非展开后的人数）
+    /// GET https://next.bgm.tv/p1/subjects/{subjectID}/staffs/positions
+    func getSubjectPersons(
+        subjectID: Int,
+        limit: Int = 20,
+        offset: Int = 0
+    ) async throws -> BgmSubjectStaffPageResult {
+        let resolvedLimit = max(1, min(limit, 100))
+        let resolvedOffset = max(0, offset)
+        let response = try await client.request(
+            BgmPagedResponse<BgmP1SubjectPositionDTO>.self,
+            method: "GET",
+            url: BangumiAPI.priv.build("p1/subjects/\(subjectID)/staffs/positions"),
+            queryItems: [
+                URLQueryItem(name: "limit", value: String(resolvedLimit)),
+                URLQueryItem(name: "offset", value: String(resolvedOffset))
+            ],
+            headers: await optionalAuthHeaders()
+        )
+        return BgmSubjectStaffPageResult(
+            persons: response.data.flatMap { $0.toRelatedPersonDTOs() },
+            rawCount: response.data.count,
+            total: response.total
         )
     }
 

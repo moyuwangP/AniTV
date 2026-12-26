@@ -294,6 +294,19 @@ nonisolated enum AnimeDetailMetadataBuilder {
         return animeItems + otherItems
     }
 
+    /// 判断横向滑动列表是否需要触发下一页预加载。
+    static func shouldTriggerHorizontalPagination(
+        currentIndex: Int,
+        totalLoadedCount: Int,
+        hasMore: Bool,
+        isLoadingMore: Bool,
+        prefetchThreshold: Int = 5
+    ) -> Bool {
+        guard hasMore, !isLoadingMore, totalLoadedCount > 0 else { return false }
+        let thresholdIndex = max(0, totalLoadedCount - max(1, prefetchThreshold))
+        return currentIndex >= thresholdIndex
+    }
+
     /// 计算「番剧吐槽」固定 4 卡槽位布局（最多 3 条吐槽 + 1 张方形“所有评论”卡）
     static func buildCommentsShelfLayout(
         comments: [BgmSubjectCommentDTO],

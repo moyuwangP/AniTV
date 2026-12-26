@@ -293,6 +293,12 @@ struct BgmUserEpisodeCollectionDTO: Codable, Identifiable, Sendable {
         try container.encode(type, forKey: .type)
         try container.encode(updatedAt, forKey: .updatedAt)
     }
+
+    nonisolated init(episode: BgmEpisodeInfo, type: Int, updatedAt: Int) {
+        self.episode = episode
+        self.type = type
+        self.updatedAt = updatedAt
+    }
 }
 
 // MARK: - Subject Infobox & Detail DTO (GET /v0/subjects/{subjectID})
@@ -636,7 +642,7 @@ struct BgmEpisodeInfo: Codable, Sendable, Hashable {
         try container.encode(disc, forKey: .disc)
     }
 
-    init(id: Int, subjectId: Int, type: Int, ep: Double, sort: Double, name: String, nameCN: String, duration: String, durationSeconds: Int, airdate: String, comment: Int, desc: String, disc: Int) {
+    nonisolated init(id: Int, subjectId: Int, type: Int, ep: Double, sort: Double, name: String, nameCN: String, duration: String, durationSeconds: Int, airdate: String, comment: Int, desc: String, disc: Int) {
         self.id = id
         self.subjectId = subjectId
         self.type = type
@@ -826,7 +832,7 @@ struct BangumiSearchSubjectDTO: Codable, Identifiable, Sendable {
         try container.encode(nsfw, forKey: .nsfw)
     }
 
-    init(
+    nonisolated init(
         id: Int,
         type: Int = 2,
         name: String,
@@ -969,11 +975,37 @@ struct BgmSearchSubjectDTO: Codable, Identifiable, Sendable {
         try container.encode(rank, forKey: .rank)
         try container.encodeIfPresent(totalEpisodes, forKey: .totalEpisodes)
     }
+
+    nonisolated init(
+        id: Int,
+        type: Int = 2,
+        name: String,
+        nameCN: String = "",
+        summary: String = "",
+        date: String? = nil,
+        platform: String? = nil,
+        images: SubjectImages? = nil,
+        score: Double = 0,
+        rank: Int = 0,
+        totalEpisodes: Int? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.name = name
+        self.nameCN = nameCN
+        self.summary = summary
+        self.date = date
+        self.platform = platform
+        self.images = images
+        self.score = score
+        self.rank = rank
+        self.totalEpisodes = totalEpisodes
+    }
 }
 
 // MARK: - Cast & Staff (GET /v0/subjects/{id}/characters & /persons)
 
-struct BgmPersonImages: Codable, Sendable {
+nonisolated struct BgmPersonImages: Codable, Sendable {
     let large: String?
     let medium: String?
     let small: String?
@@ -995,10 +1027,16 @@ struct BgmPersonImages: Codable, Sendable {
     }
 }
 
-struct BgmPersonActorDTO: Codable, Identifiable, Sendable {
+nonisolated struct BgmPersonActorDTO: Codable, Identifiable, Sendable {
     let id: Int
     let name: String
     let images: BgmPersonImages?
+
+    nonisolated init(id: Int, name: String, images: BgmPersonImages? = nil) {
+        self.id = id
+        self.name = name
+        self.images = images
+    }
 
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -1008,7 +1046,7 @@ struct BgmPersonActorDTO: Codable, Identifiable, Sendable {
     }
 }
 
-struct BgmRelatedCharacterDTO: Codable, Identifiable, Sendable {
+nonisolated struct BgmRelatedCharacterDTO: Codable, Identifiable, Sendable {
     let id: Int
     let name: String
     let relation: String
@@ -1023,6 +1061,20 @@ struct BgmRelatedCharacterDTO: Codable, Identifiable, Sendable {
         case id, name, relation, images, actors
     }
 
+    nonisolated init(
+        id: Int,
+        name: String,
+        relation: String = "",
+        images: BgmPersonImages? = nil,
+        actors: [BgmPersonActorDTO] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.relation = relation
+        self.images = images
+        self.actors = actors
+    }
+
     nonisolated init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(Int.self, forKey: .id)
@@ -1033,19 +1085,39 @@ struct BgmRelatedCharacterDTO: Codable, Identifiable, Sendable {
     }
 }
 
-struct BgmRelatedPersonDTO: Codable, Identifiable, Sendable {
+nonisolated struct BgmRelatedPersonDTO: Codable, Identifiable, Sendable {
     let id: Int
     let name: String
     let relation: String
     let images: BgmPersonImages?
     let career: [String]
+    let positionID: Int?
 
     var uniqueKey: String {
-        "\(id)-\(relation)"
+        if let positionID {
+            return "\(positionID)-\(id)"
+        }
+        return "\(id)-\(relation)"
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, relation, images, career
+        case id, name, relation, images, career, positionID
+    }
+
+    nonisolated init(
+        id: Int,
+        name: String,
+        relation: String = "",
+        images: BgmPersonImages? = nil,
+        career: [String] = [],
+        positionID: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.relation = relation
+        self.images = images
+        self.career = career
+        self.positionID = positionID
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -1055,6 +1127,7 @@ struct BgmRelatedPersonDTO: Codable, Identifiable, Sendable {
         self.relation = (try? container.decode(String.self, forKey: .relation)) ?? ""
         self.images = try? container.decodeIfPresent(BgmPersonImages.self, forKey: .images)
         self.career = (try? container.decodeIfPresent([String].self, forKey: .career)) ?? []
+        self.positionID = try? container.decodeIfPresent(Int.self, forKey: .positionID)
     }
 }
 
@@ -1843,5 +1916,730 @@ nonisolated struct BgmCharacterCommentDTO: Codable, Identifiable, Sendable {
         try container.encode(state, forKey: .state)
         try container.encodeIfPresent(user, forKey: .user)
         try container.encode(replies, forKey: .replies)
+    }
+}
+
+// MARK: - Bangumi p1 Subject / Episode / Search / Collection Wire DTOs
+
+nonisolated enum BgmP1ValueParser {
+    /// 解析 `p1` 分集时长（支持 `HH:MM:SS`、`MM:SS`、`1h20m30s`、`24m` 等格式）为秒数。
+    static func parseDurationSeconds(_ raw: String) -> Int {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return 0 }
+
+        if trimmed.contains(":") {
+            let parts = trimmed.split(separator: ":").compactMap { Int($0) }
+            if parts.count == 3 {
+                return max(0, parts[0] * 3600 + parts[1] * 60 + parts[2])
+            }
+            if parts.count == 2 {
+                return max(0, parts[0] * 60 + parts[1])
+            }
+        }
+
+        let unitPatterns: [(String, Int)] = [
+            (#"(\d+)\s*h"#, 3600),
+            (#"(\d+)\s*m"#, 60),
+            (#"(\d+)\s*s"#, 1),
+            (#"(\d+)\s*小时"#, 3600),
+            (#"(\d+)\s*分"#, 60),
+            (#"(\d+)\s*秒"#, 1)
+        ]
+        var total = 0
+        var matchedAny = false
+        for (pattern, multiplier) in unitPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let range = Range(match.range(at: 1), in: trimmed),
+               let value = Int(trimmed[range]) {
+                total += value * multiplier
+                matchedAny = true
+            }
+        }
+        if matchedAny {
+            return max(0, total)
+        }
+
+        if let seconds = Int(trimmed) {
+            return max(0, seconds)
+        }
+        return 0
+    }
+
+    /// 从 `SlimSubject.info` 中提取放送/发售日期（如 `"24话 / 2008年10月4日 / ..."` → `"2008-10-04"`）。
+    static func extractDateFromSubjectInfo(_ info: String) -> String? {
+        let trimmed = info.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let regex = try? NSRegularExpression(pattern: #"(\d{4})年(\d{1,2})月(\d{1,2})日"#),
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let yRange = Range(match.range(at: 1), in: trimmed),
+           let mRange = Range(match.range(at: 2), in: trimmed),
+           let dRange = Range(match.range(at: 3), in: trimmed),
+           let y = Int(trimmed[yRange]),
+           let m = Int(trimmed[mRange]),
+           let d = Int(trimmed[dRange]) {
+            return String(format: "%04d-%02d-%02d", y, m, d)
+        }
+
+        if let regex = try? NSRegularExpression(pattern: #"(\d{4})-(\d{2})-(\d{2})"#),
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let range = Range(match.range(at: 0), in: trimmed) {
+            return String(trimmed[range])
+        }
+
+        if let regex = try? NSRegularExpression(pattern: #"(\d{4})年(\d{1,2})月"#),
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let yRange = Range(match.range(at: 1), in: trimmed),
+           let mRange = Range(match.range(at: 2), in: trimmed),
+           let y = Int(trimmed[yRange]),
+           let m = Int(trimmed[mRange]) {
+            return String(format: "%04d-%02d", y, m)
+        }
+
+        return nil
+    }
+
+    /// 从 `SlimSubject.info` 中提取话数（如 `"24话 / ..."` → `24`）。
+    static func extractEpisodeCountFromSubjectInfo(_ info: String) -> Int? {
+        let trimmed = info.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let regex = try? NSRegularExpression(pattern: #"(\d+)\s*[话話]"#),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let range = Range(match.range(at: 1), in: trimmed),
+              let count = Int(trimmed[range]),
+              count > 0 else {
+            return nil
+        }
+        return count
+    }
+
+    static func formatUnixTimestampISO8601(_ timestamp: Int) -> String {
+        guard timestamp > 0 else { return "" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
+    }
+}
+
+nonisolated struct BgmSubjectWithInterestResult: Sendable {
+    let subject: SubjectDetailDTO
+    let interest: UserSubjectCollectionDTO?
+}
+
+nonisolated struct BgmEpisodesWithCollectionsResult: Sendable {
+    let episodes: [BgmEpisodeInfo]
+    let total: Int
+    let userEpisodeCollections: [BgmUserEpisodeCollectionDTO]
+}
+
+nonisolated struct BgmP1SubjectAirtimeDTO: Codable, Sendable {
+    let date: String
+    let year: Int
+    let month: Int
+    let weekday: Int
+
+    enum CodingKeys: String, CodingKey {
+        case date, year, month, weekday
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.date = (try? container.decode(String.self, forKey: .date)) ?? ""
+        self.year = (try? container.decode(Int.self, forKey: .year)) ?? 0
+        self.month = (try? container.decode(Int.self, forKey: .month)) ?? 0
+        self.weekday = (try? container.decode(Int.self, forKey: .weekday)) ?? 0
+    }
+}
+
+nonisolated struct BgmP1SubjectPlatformDTO: Codable, Sendable {
+    let id: Int
+    let type: String
+    let typeCN: String
+    let alias: String
+
+    var displayName: String {
+        let trimmedCN = typeCN.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedCN.isEmpty ? type.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedCN
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, typeCN, alias
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.type = (try? container.decode(String.self, forKey: .type)) ?? ""
+        self.typeCN = (try? container.decode(String.self, forKey: .typeCN)) ?? ""
+        self.alias = (try? container.decode(String.self, forKey: .alias)) ?? ""
+    }
+}
+
+nonisolated struct BgmP1SubjectInterestDTO: Codable, Sendable {
+    let id: Int
+    let rate: Int
+    let type: Int
+    let comment: String
+    let tags: [String]
+    let epStatus: Int
+    let volStatus: Int
+    let isPrivate: Bool
+    let updatedAt: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, rate, type, comment, tags, epStatus, volStatus, updatedAt
+        case isPrivate = "private"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.rate = (try? container.decode(Int.self, forKey: .rate)) ?? 0
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+        self.comment = (try? container.decode(String.self, forKey: .comment)) ?? ""
+        self.tags = (try? container.decodeIfPresent([String].self, forKey: .tags)) ?? []
+        self.epStatus = (try? container.decode(Int.self, forKey: .epStatus)) ?? 0
+        self.volStatus = (try? container.decode(Int.self, forKey: .volStatus)) ?? 0
+        self.isPrivate = (try? container.decode(Bool.self, forKey: .isPrivate)) ?? false
+        self.updatedAt = (try? container.decode(Int.self, forKey: .updatedAt)) ?? 0
+    }
+}
+
+nonisolated struct BgmP1SubjectDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let type: Int
+    let name: String
+    let nameCN: String
+    let summary: String
+    let info: String
+    let nsfw: Bool
+    let locked: Bool
+    let airtime: BgmP1SubjectAirtimeDTO?
+    let platform: BgmP1SubjectPlatformDTO?
+    let images: SubjectImages?
+    let volumes: Int
+    let eps: Int
+    let rating: SubjectRating
+    let collection: SubjectCollectionDTO?
+    let tags: [SubjectTagDTO]
+    let metaTags: [String]
+    let infobox: [BgmCharacterInfoboxItemDTO]
+    let interest: BgmP1SubjectInterestDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, name, nameCN, summary, info, nsfw, locked, airtime, platform, images, volumes, eps, rating, collection, tags, metaTags, infobox, interest
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 2
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+        self.locked = (try? container.decode(Bool.self, forKey: .locked)) ?? false
+        self.airtime = try? container.decodeIfPresent(BgmP1SubjectAirtimeDTO.self, forKey: .airtime)
+        self.platform = try? container.decodeIfPresent(BgmP1SubjectPlatformDTO.self, forKey: .platform)
+        self.images = try? container.decodeIfPresent(SubjectImages.self, forKey: .images)
+        self.volumes = (try? container.decode(Int.self, forKey: .volumes)) ?? 0
+        self.eps = (try? container.decode(Int.self, forKey: .eps)) ?? 0
+        self.rating = (try? container.decode(SubjectRating.self, forKey: .rating)) ?? SubjectRating(rank: 0, score: 0, total: 0)
+        self.collection = try? container.decodeIfPresent(SubjectCollectionDTO.self, forKey: .collection)
+        self.tags = (try? container.decodeIfPresent([SubjectTagDTO].self, forKey: .tags)) ?? []
+        self.metaTags = (try? container.decodeIfPresent([String].self, forKey: .metaTags)) ?? []
+        self.infobox = (try? container.decodeIfPresent([BgmCharacterInfoboxItemDTO].self, forKey: .infobox)) ?? []
+        self.interest = try? container.decodeIfPresent(BgmP1SubjectInterestDTO.self, forKey: .interest)
+    }
+
+    func toSubjectDetailDTO() -> SubjectDetailDTO {
+        let resolvedDate = airtime?.date.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPlatform = platform?.displayName
+        let mappedInfobox: [SubjectInfoboxItemDTO] = infobox.map { item in
+            if item.values.count == 1, item.values[0].k == nil {
+                return SubjectInfoboxItemDTO(key: item.key, value: .string(item.values[0].v))
+            }
+            return SubjectInfoboxItemDTO(
+                key: item.key,
+                value: .list(item.values.map { SubjectInfoboxKV(k: $0.k, v: $0.v) })
+            )
+        }
+
+        return SubjectDetailDTO(
+            id: id,
+            type: type,
+            name: name,
+            nameCN: nameCN,
+            summary: summary.isEmpty ? info : summary,
+            nsfw: nsfw,
+            locked: locked,
+            date: (resolvedDate?.isEmpty == false) ? resolvedDate : nil,
+            platform: (resolvedPlatform?.isEmpty == false) ? resolvedPlatform : nil,
+            images: images,
+            volumes: volumes > 0 ? volumes : nil,
+            eps: eps > 0 ? eps : nil,
+            totalEpisodes: eps > 0 ? eps : nil,
+            rating: rating,
+            collection: collection,
+            tags: tags.isEmpty ? nil : tags,
+            metaTags: metaTags.isEmpty ? nil : metaTags,
+            infobox: mappedInfobox.isEmpty ? nil : mappedInfobox
+        )
+    }
+
+    func toUserSubjectCollectionDTO() -> UserSubjectCollectionDTO? {
+        guard let interest else { return nil }
+        let fallbackImages = SubjectImages(large: "", common: "", medium: "", small: "", grid: "")
+        let collectionSubject = BgmCollectionSubjectDTO(
+            id: id,
+            type: type,
+            name: name,
+            nameCN: nameCN,
+            shortSummary: summary.isEmpty ? info : summary,
+            date: airtime?.date.isEmpty == false ? airtime?.date : nil,
+            images: images ?? fallbackImages,
+            volumes: volumes,
+            eps: eps,
+            collectionTotal: collection?.values.reduce(0, +) ?? 0,
+            score: rating.score,
+            rank: rating.rank
+        )
+        return UserSubjectCollectionDTO(
+            subjectID: id,
+            subjectType: type,
+            rate: interest.rate,
+            type: interest.type,
+            comment: interest.comment.isEmpty ? nil : interest.comment,
+            tags: interest.tags,
+            epStatus: interest.epStatus,
+            volStatus: interest.volStatus,
+            updatedAt: BgmP1ValueParser.formatUnixTimestampISO8601(interest.updatedAt),
+            isPrivate: interest.isPrivate,
+            subject: collectionSubject
+        )
+    }
+}
+
+nonisolated struct BgmP1EpisodeCollectionDTO: Codable, Sendable {
+    let status: Int
+    let updatedAt: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case status, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = (try? container.decode(Int.self, forKey: .status)) ?? 0
+        self.updatedAt = try? container.decodeIfPresent(Int.self, forKey: .updatedAt)
+    }
+}
+
+nonisolated struct BgmP1EpisodeDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let subjectID: Int
+    let sort: Double
+    let type: Int
+    let disc: Int
+    let name: String
+    let nameCN: String
+    let duration: String
+    let airdate: String
+    let comment: Int
+    let desc: String
+    let collection: BgmP1EpisodeCollectionDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case id, subjectID, sort, type, disc, name, nameCN, duration, airdate, comment, desc, collection
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.subjectID = (try? container.decode(Int.self, forKey: .subjectID)) ?? 0
+        self.sort = (try? container.decode(Double.self, forKey: .sort)) ?? 0
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+        self.disc = (try? container.decode(Int.self, forKey: .disc)) ?? 0
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.duration = (try? container.decode(String.self, forKey: .duration)) ?? ""
+        self.airdate = (try? container.decode(String.self, forKey: .airdate)) ?? ""
+        self.comment = (try? container.decode(Int.self, forKey: .comment)) ?? 0
+        self.desc = (try? container.decode(String.self, forKey: .desc)) ?? ""
+        self.collection = try? container.decodeIfPresent(BgmP1EpisodeCollectionDTO.self, forKey: .collection)
+    }
+
+    func toEpisodeInfo(ep: Double? = nil) -> BgmEpisodeInfo {
+        BgmEpisodeInfo(
+            id: id,
+            subjectId: subjectID,
+            type: type,
+            ep: ep ?? sort,
+            sort: sort,
+            name: name,
+            nameCN: nameCN,
+            duration: duration,
+            durationSeconds: BgmP1ValueParser.parseDurationSeconds(duration),
+            airdate: airdate,
+            comment: comment,
+            desc: desc,
+            disc: disc
+        )
+    }
+
+    func toUserEpisodeCollectionDTO(ep: Double? = nil) -> BgmUserEpisodeCollectionDTO? {
+        guard let collection else { return nil }
+        return BgmUserEpisodeCollectionDTO(
+            episode: toEpisodeInfo(ep: ep),
+            type: collection.status,
+            updatedAt: collection.updatedAt ?? 0
+        )
+    }
+}
+
+nonisolated struct BgmP1SubjectRelationTypeDTO: Codable, Sendable {
+    let id: Int
+    let cn: String
+    let en: String
+    let jp: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, cn, en, jp
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.cn = (try? container.decode(String.self, forKey: .cn)) ?? ""
+        self.en = (try? container.decode(String.self, forKey: .en)) ?? ""
+        self.jp = (try? container.decode(String.self, forKey: .jp)) ?? ""
+    }
+}
+
+nonisolated struct BgmP1SubjectRelationDTO: Codable, Sendable {
+    let subject: BgmCharacterSlimSubjectDTO
+    let relation: BgmP1SubjectRelationTypeDTO
+    let order: Int
+
+    enum CodingKeys: String, CodingKey {
+        case subject, relation, order
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.subject = try container.decode(BgmCharacterSlimSubjectDTO.self, forKey: .subject)
+        self.relation = try container.decode(BgmP1SubjectRelationTypeDTO.self, forKey: .relation)
+        self.order = (try? container.decode(Int.self, forKey: .order)) ?? 0
+    }
+
+    func toRelatedSubjectDTO() -> BgmRelatedSubjectDTO {
+        let relationLabel = relation.cn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? relation.en.trimmingCharacters(in: .whitespacesAndNewlines)
+            : relation.cn.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BgmRelatedSubjectDTO(
+            id: subject.id,
+            type: subject.type,
+            name: subject.name,
+            nameCN: subject.nameCN,
+            relation: relationLabel,
+            images: subject.images
+        )
+    }
+}
+
+nonisolated struct BgmP1SubjectCharacterDTO: Codable, Sendable {
+    let character: BgmSlimCharacterDTO
+    let casts: [BgmCharacterCastDTO]
+    let type: Int
+    let order: Int
+
+    enum CodingKeys: String, CodingKey {
+        case character, casts, type, order
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.character = try container.decode(BgmSlimCharacterDTO.self, forKey: .character)
+        self.casts = (try? container.decodeIfPresent([BgmCharacterCastDTO].self, forKey: .casts)) ?? []
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 0
+        self.order = (try? container.decode(Int.self, forKey: .order)) ?? 0
+    }
+
+    func toRelatedCharacterDTO() -> BgmRelatedCharacterDTO {
+        let relationLabel: String
+        switch type {
+        case 1: relationLabel = "主角"
+        case 2: relationLabel = "配角"
+        case 3: relationLabel = "客串"
+        default: relationLabel = ""
+        }
+
+        let orderedActors = casts
+            .enumerated()
+            .sorted { lhs, rhs in
+                let lp = lhs.element.castType?.sortPriority ?? Int.max
+                let rp = rhs.element.castType?.sortPriority ?? Int.max
+                if lp != rp { return lp < rp }
+                return lhs.offset < rhs.offset
+            }
+            .map { pair in
+                BgmPersonActorDTO(
+                    id: pair.element.person.id,
+                    name: pair.element.person.displayName,
+                    images: pair.element.person.images
+                )
+            }
+
+        return BgmRelatedCharacterDTO(
+            id: character.id,
+            name: character.displayName,
+            relation: relationLabel,
+            images: character.images,
+            actors: orderedActors
+        )
+    }
+}
+
+nonisolated struct BgmP1StaffPositionTypeDTO: Codable, Sendable {
+    let id: Int
+    let cn: String
+    let en: String
+    let jp: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, cn, en, jp
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(Int.self, forKey: .id)) ?? 0
+        self.cn = (try? container.decode(String.self, forKey: .cn)) ?? ""
+        self.en = (try? container.decode(String.self, forKey: .en)) ?? ""
+        self.jp = (try? container.decode(String.self, forKey: .jp)) ?? ""
+    }
+}
+
+nonisolated struct BgmP1SubjectPositionStaffDTO: Codable, Sendable {
+    let person: BgmSlimPersonDTO
+    let summary: String
+    let appearEps: String
+
+    enum CodingKeys: String, CodingKey {
+        case person, summary, appearEps
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.person = try container.decode(BgmSlimPersonDTO.self, forKey: .person)
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+        self.appearEps = (try? container.decode(String.self, forKey: .appearEps)) ?? ""
+    }
+}
+
+nonisolated struct BgmP1SubjectPositionDTO: Codable, Sendable {
+    let position: BgmP1StaffPositionTypeDTO
+    let staffs: [BgmP1SubjectPositionStaffDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case position, staffs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.position = try container.decode(BgmP1StaffPositionTypeDTO.self, forKey: .position)
+        self.staffs = (try? container.decodeIfPresent([BgmP1SubjectPositionStaffDTO].self, forKey: .staffs)) ?? []
+    }
+
+    func toRelatedPersonDTOs() -> [BgmRelatedPersonDTO] {
+        let cn = position.cn.trimmingCharacters(in: .whitespacesAndNewlines)
+        let en = position.en.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relationLabel = cn.isEmpty ? en : cn
+
+        return staffs.map { entry in
+            BgmRelatedPersonDTO(
+                id: entry.person.id,
+                name: entry.person.displayName,
+                relation: relationLabel,
+                images: entry.person.images,
+                career: entry.person.career,
+                positionID: position.id
+            )
+        }
+    }
+}
+
+nonisolated struct BgmSubjectStaffPageResult: Sendable {
+    let persons: [BgmRelatedPersonDTO]
+    let rawCount: Int
+    let total: Int
+}
+
+nonisolated struct BgmRelatedSubjectsCursor: Equatable, Sendable {
+    static let defaultTypeOrder: [Int] = [2, 1, 3, 4, 6]
+
+    let typeOrder: [Int]
+    var typeIndex: Int
+    var offset: Int
+
+    var hasMore: Bool {
+        typeIndex < typeOrder.count
+    }
+
+    var currentType: Int? {
+        guard typeIndex < typeOrder.count else { return nil }
+        return typeOrder[typeIndex]
+    }
+
+    init(typeOrder: [Int] = Self.defaultTypeOrder, typeIndex: Int = 0, offset: Int = 0) {
+        self.typeOrder = typeOrder
+        self.typeIndex = max(0, typeIndex)
+        self.offset = max(0, offset)
+    }
+
+    mutating func advance(receivedCount: Int, total: Int) {
+        guard typeIndex < typeOrder.count else { return }
+        let nextOffset = offset + receivedCount
+        if receivedCount > 0 && nextOffset < total {
+            offset = nextOffset
+        } else {
+            typeIndex += 1
+            offset = 0
+        }
+    }
+}
+
+nonisolated struct BgmRelatedSubjectsBatchResult: Sendable {
+    let items: [BgmRelatedSubjectDTO]
+    let nextCursor: BgmRelatedSubjectsCursor
+}
+
+nonisolated struct BgmP1SearchSubjectFilter: Encodable, Sendable {
+    let type: [Int]?
+    let tags: [String]?
+    let metaTags: [String]?
+    let date: [String]?
+    let rating: [String]?
+    let rank: [String]?
+    let nsfw: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case type, tags, metaTags, date, rating, rank, nsfw
+    }
+
+    init(
+        type: [Int]? = [2],
+        tags: [String]? = nil,
+        metaTags: [String]? = nil,
+        date: [String]? = nil,
+        rating: [String]? = nil,
+        rank: [String]? = nil,
+        nsfw: Bool? = false
+    ) {
+        self.type = type
+        self.tags = tags
+        self.metaTags = metaTags
+        self.date = date
+        self.rating = rating
+        self.rank = rank
+        self.nsfw = nsfw
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(type, forKey: .type)
+        try container.encodeIfPresent(tags, forKey: .tags)
+        try container.encodeIfPresent(metaTags, forKey: .metaTags)
+        try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(rating, forKey: .rating)
+        try container.encodeIfPresent(rank, forKey: .rank)
+        try container.encodeIfPresent(nsfw, forKey: .nsfw)
+    }
+}
+
+nonisolated struct BgmP1SearchSubjectRequest: Encodable, Sendable {
+    let keyword: String
+    let sort: String
+    let filter: BgmP1SearchSubjectFilter?
+
+    enum CodingKeys: String, CodingKey {
+        case keyword, sort, filter
+    }
+
+    init(keyword: String, sort: String, filter: BgmP1SearchSubjectFilter?) {
+        self.keyword = keyword
+        self.sort = sort
+        self.filter = filter
+    }
+}
+
+nonisolated struct BgmP1SearchSlimSubjectDTO: Codable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let nameCN: String
+    let type: Int
+    let info: String
+    let locked: Bool
+    let nsfw: Bool
+    let rating: SubjectRating
+    let images: SubjectImages?
+    let platform: BgmP1SubjectPlatformDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, nameCN, type, info, locked, nsfw, rating, images, platform
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        self.nameCN = (try? container.decode(String.self, forKey: .nameCN)) ?? ""
+        self.type = (try? container.decode(Int.self, forKey: .type)) ?? 2
+        self.info = (try? container.decode(String.self, forKey: .info)) ?? ""
+        self.locked = (try? container.decode(Bool.self, forKey: .locked)) ?? false
+        self.nsfw = (try? container.decode(Bool.self, forKey: .nsfw)) ?? false
+        self.rating = (try? container.decode(SubjectRating.self, forKey: .rating)) ?? SubjectRating(rank: 0, score: 0, total: 0)
+        self.images = try? container.decodeIfPresent(SubjectImages.self, forKey: .images)
+        self.platform = try? container.decodeIfPresent(BgmP1SubjectPlatformDTO.self, forKey: .platform)
+    }
+
+    func toBangumiSearchSubjectDTO() -> BangumiSearchSubjectDTO {
+        let resolvedPlatform = platform?.displayName
+        let epCount = BgmP1ValueParser.extractEpisodeCountFromSubjectInfo(info)
+        return BangumiSearchSubjectDTO(
+            id: id,
+            type: type,
+            name: name,
+            nameCN: nameCN,
+            date: BgmP1ValueParser.extractDateFromSubjectInfo(info),
+            platform: (resolvedPlatform?.isEmpty == false) ? resolvedPlatform : nil,
+            summary: info,
+            image: images?.large,
+            images: images,
+            rating: rating,
+            eps: epCount,
+            totalEpisodes: epCount,
+            nsfw: nsfw
+        )
+    }
+
+    func toBgmSearchSubjectDTO() -> BgmSearchSubjectDTO {
+        let resolvedPlatform = platform?.displayName
+        let epCount = BgmP1ValueParser.extractEpisodeCountFromSubjectInfo(info)
+        return BgmSearchSubjectDTO(
+            id: id,
+            type: type,
+            name: name,
+            nameCN: nameCN,
+            summary: info,
+            date: BgmP1ValueParser.extractDateFromSubjectInfo(info),
+            platform: (resolvedPlatform?.isEmpty == false) ? resolvedPlatform : nil,
+            images: images,
+            score: rating.score,
+            rank: rating.rank,
+            totalEpisodes: epCount
+        )
     }
 }

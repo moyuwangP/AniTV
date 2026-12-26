@@ -749,7 +749,7 @@ private enum BangumiTokenExchangeService {
 
 private enum BangumiUserService {
     static func fetchCurrentUser(accessToken: String) async throws -> BangumiCurrentUser {
-        var request = URLRequest(url: BangumiAPI.pub.build("v0/me"))
+        var request = URLRequest(url: BangumiAPI.priv.build("p1/me"))
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(APIConfig.userAgent, forHTTPHeaderField: "User-Agent")

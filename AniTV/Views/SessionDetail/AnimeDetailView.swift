@@ -36,9 +36,23 @@ struct AnimeDetailView: View {
     @State private var detailRefreshToken = 1
     @State private var shouldPromptMarkWatchingAfterPlayerExit = false
     @State private var showingMarkWatchingPrompt = false
+    private let shelfPageSize = 20
+    private let shelfPrefetchThreshold = 5
+    @State private var shelfLoadGeneration: Int = 0
     @State private var relatedSubjects: [BgmRelatedSubjectDTO] = []
+    @State private var relatedSubjectsCursor = BgmRelatedSubjectsCursor()
+    @State private var hasMoreRelatedSubjects: Bool = false
+    @State private var isLoadingMoreRelatedSubjects = false
     @State private var characters: [BgmRelatedCharacterDTO] = []
+    @State private var charactersTotal: Int = 0
+    @State private var charactersNextOffset: Int = 0
+    @State private var hasMoreCharacters: Bool = false
+    @State private var isLoadingMoreCharacters = false
     @State private var persons: [BgmRelatedPersonDTO] = []
+    @State private var staffTotal: Int = 0
+    @State private var staffNextOffset: Int = 0
+    @State private var hasMoreStaff: Bool = false
+    @State private var isLoadingMoreStaff = false
     @State private var comments: [BgmSubjectCommentDTO] = []
     @State private var commentsTotal: Int = 0
     @State private var commentsNextOffset: Int = 0
@@ -100,7 +114,6 @@ struct AnimeDetailView: View {
     @State private var cachedRelatedSubjectIDs: [Int] = []
     @State private var cachedDisplayedCharacters: [BgmRelatedCharacterDTO] = []
     @State private var cachedDisplayedCharacterIDs: [Int] = []
-    @State private var cachedDedupedPersons: [BgmRelatedPersonDTO] = []
     @State private var cachedDisplayedPersons: [BgmRelatedPersonDTO] = []
     @State private var cachedDisplayedPersonKeys: [String] = []
 
@@ -728,6 +741,15 @@ struct AnimeDetailView: View {
                         }
                         .id(item.id)
                         .focused($focusedRelatedSubjectID, equals: item.id)
+                        .onAppear {
+                            triggerLoadMoreRelatedSubjectsIfNeeded(index: index)
+                        }
+                    }
+
+                    if isLoadingMoreRelatedSubjects {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(width: 90, height: 366)
                     }
                 }
                 .padding(.top, 22)
@@ -746,6 +768,9 @@ struct AnimeDetailView: View {
                     hasScrolledBelowEpisodes = true
                     lastDetailFocusTarget = .relatedSubject(newID)
                     dropShelfTitles(except: .related)
+                    if let index = cachedRelatedSubjectIDs.firstIndex(of: newID) {
+                        triggerLoadMoreRelatedSubjectsIfNeeded(index: index)
+                    }
                 }
                 updateRelatedTitleLiftState(for: newID)
             }
@@ -764,7 +789,7 @@ struct AnimeDetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 50) {
-                    ForEach(cachedDisplayedCharacters) { character in
+                    ForEach(Array(cachedDisplayedCharacters.enumerated()), id: \.element.id) { index, character in
                         DetailCircularPersonCardView(
                             imageURL: character.images?.preferredURL,
                             primaryText: character.name,
@@ -776,6 +801,15 @@ struct AnimeDetailView: View {
                         )
                         .id(character.id)
                         .focused($focusedCharacterID, equals: character.id)
+                        .onAppear {
+                            triggerLoadMoreCharactersIfNeeded(index: index)
+                        }
+                    }
+
+                    if isLoadingMoreCharacters {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(width: 90, height: 224)
                     }
                 }
                 .padding(.top, 22)
@@ -794,6 +828,9 @@ struct AnimeDetailView: View {
                     hasScrolledBelowEpisodes = true
                     lastDetailFocusTarget = .character(newID)
                     dropShelfTitles(except: .characters)
+                    if let index = cachedDisplayedCharacterIDs.firstIndex(of: newID) {
+                        triggerLoadMoreCharactersIfNeeded(index: index)
+                    }
                 }
                 updateCharactersTitleLiftState(for: newID)
             }
@@ -812,7 +849,7 @@ struct AnimeDetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 50) {
-                    ForEach(cachedDisplayedPersons, id: \.uniqueKey) { person in
+                    ForEach(Array(cachedDisplayedPersons.enumerated()), id: \.element.uniqueKey) { index, person in
                         DetailCircularPersonCardView(
                             imageURL: person.images?.preferredURL,
                             primaryText: person.name,
@@ -821,6 +858,15 @@ struct AnimeDetailView: View {
                         )
                         .id(person.uniqueKey)
                         .focused($focusedStaffKey, equals: person.uniqueKey)
+                        .onAppear {
+                            triggerLoadMoreStaffIfNeeded(index: index)
+                        }
+                    }
+
+                    if isLoadingMoreStaff {
+                        ProgressView()
+                            .tint(.white)
+                            .frame(width: 90, height: 224)
                     }
                 }
                 .padding(.top, 22)
@@ -839,6 +885,9 @@ struct AnimeDetailView: View {
                     hasScrolledBelowEpisodes = true
                     lastDetailFocusTarget = .staff(newKey)
                     dropShelfTitles(except: .staff)
+                    if let index = cachedDisplayedPersonKeys.firstIndex(of: newKey) {
+                        triggerLoadMoreStaffIfNeeded(index: index)
+                    }
                 }
                 updateStaffTitleLiftState(for: newKey)
             }
@@ -1083,7 +1132,7 @@ struct AnimeDetailView: View {
             focusedRelatedSubjectID = id
         case .character(let id) where characters.contains(where: { $0.id == id }):
             focusedCharacterID = id
-        case .staff(let key) where cachedDedupedPersons.contains(where: { $0.uniqueKey == key }):
+        case .staff(let key) where persons.contains(where: { $0.uniqueKey == key }):
             focusedStaffKey = key
         case .comment(let id):
             focusedCommentID = id
@@ -1332,8 +1381,10 @@ struct AnimeDetailView: View {
     private func loadData() async {
         let bgmRepo = BangumiRepository()
         var authenticatedProfile: UserProfile?
-        await MainActor.run {
+        let generation = await MainActor.run { () -> Int in
             didLoadSubjectCollectionState = false
+            shelfLoadGeneration += 1
+            return shelfLoadGeneration
         }
         do {
             let profile = try await AniTVDatabase.currentUserProfile(in: database)
@@ -1369,35 +1420,59 @@ struct AnimeDetailView: View {
             }
         }
 
-        // 1. 核心数据：条目详情
+        if bgmUserID == nil {
+            await MainActor.run {
+                subjectCollectionType = nil
+                didLoadSubjectCollectionState = false
+                userEpisodeCollectionTypesByEpisodeID = [:]
+                localResumeSecondsByEpisodeID = [:]
+            }
+        }
+
+        // 1. 核心数据：条目详情（p1 登录态下直接内嵌用户收藏状态 interest）
         let subjectTask = Task {
             do {
-                let detail = try await bgmRepo.getSubject(subjectID: bgmId)
+                let result = try await bgmRepo.getSubjectWithUserInterest(subjectID: bgmId)
                 await MainActor.run {
-                    subject = detail
-                    if backdropURL == nil, let large = detail.images?.large {
+                    subject = result.subject
+                    if backdropURL == nil, let large = result.subject.images?.large {
                         backdropURL = URL(string: large)
+                    }
+                    if bgmUserID != nil {
+                        subjectCollectionType = result.interest?.type
+                        didLoadSubjectCollectionState = true
                     }
                     rebuildSubjectCaches()
                 }
             } catch {
+                if bgmUserID != nil {
+                    await MainActor.run {
+                        subjectCollectionType = nil
+                        didLoadSubjectCollectionState = true
+                    }
+                }
                 print("Failed to load subject detail: \(error)")
             }
         }
 
-        // 2. 核心数据：剧集列表（及登录态下的本地续播进度、非阻塞剧照拉取）
+        // 2. 核心数据：剧集列表（p1 登录态下直接内嵌每集观看状态 collection.status）
         let episodesTask = Task {
             do {
-                let response = try await bgmRepo.getEpisodes(id: bgmId)
+                let result = try await bgmRepo.getEpisodesWithUserCollections(id: bgmId)
                 await MainActor.run {
-                    episodes = response.data
+                    episodes = result.episodes
+                    if bgmUserID != nil {
+                        userEpisodeCollectionTypesByEpisodeID = Dictionary(
+                            uniqueKeysWithValues: result.userEpisodeCollections.map { ($0.episode.id, $0.type) }
+                        )
+                    }
                     isEpisodesLoading = false
                     rebuildEpisodeCaches()
                 }
                 Task {
                     let stills = await TMDBEpisodeStillRepository.shared.getEpisodeStills(
                         subjectId: bgmId,
-                        episodes: response.data,
+                        episodes: result.episodes,
                         database: database
                     )
                     await MainActor.run {
@@ -1408,7 +1483,7 @@ struct AnimeDetailView: View {
                     do {
                         let localStates = try await AniTVDatabase.localEpisodeWatchStates(
                             bgmUserID: bgmUserID,
-                            episodeIDs: response.data.map(\.id),
+                            episodeIDs: result.episodes.map(\.id),
                             in: database
                         )
                         await MainActor.run {
@@ -1428,70 +1503,53 @@ struct AnimeDetailView: View {
             }
         }
 
-        // 3 & 4. 核心数据（仅登录用户强依赖）：条目收藏状态 + 分集观看状态
-        var userCollectionTask: Task<Void, Never>? = nil
-        var userEpisodesTask: Task<Void, Never>? = nil
-
-        if bgmUserID != nil {
-            userCollectionTask = Task {
-                do {
-                    let collection = try await bgmRepo.currentUserCollection(subjectID: bgmId)
-                    await MainActor.run {
-                        subjectCollectionType = collection?.type
-                        didLoadSubjectCollectionState = true
-                    }
-                } catch {
-                    print("Failed to load user subject collection: \(error)")
-                    await MainActor.run {
-                        subjectCollectionType = nil
-                        didLoadSubjectCollectionState = true
-                    }
-                }
-            }
-
-            userEpisodesTask = Task {
-                do {
-                    let collections = try await bgmRepo.fetchUserEpisodeCollections(subjectID: bgmId)
-                    await MainActor.run {
-                        userEpisodeCollectionTypesByEpisodeID = Dictionary(
-                            uniqueKeysWithValues: collections.map { ($0.episode.id, $0.type) }
-                        )
-                    }
-                } catch {
-                    print("Failed to load user episode collections: \(error)")
-                }
-            }
-        } else {
-            await MainActor.run {
-                subjectCollectionType = nil
-                didLoadSubjectCollectionState = false
-                userEpisodeCollectionTypesByEpisodeID = [:]
-                localResumeSecondsByEpisodeID = [:]
-            }
-        }
-
         // 四个次级栏目各自独立并发加载，不阻塞首屏门控
         Task {
-            guard let fetchedRelated = try? await bgmRepo.getRelatedSubjects(subjectID: bgmId) else { return }
-            let prepared = AnimeDetailMetadataBuilder.prepareRelatedSubjects(fetchedRelated)
+            guard let batch = try? await bgmRepo.getRelatedSubjectsBatch(
+                subjectID: bgmId,
+                cursor: BgmRelatedSubjectsCursor(),
+                pageSize: shelfPageSize
+            ) else { return }
             await MainActor.run {
-                self.relatedSubjects = prepared
+                guard generation == shelfLoadGeneration else { return }
+                self.relatedSubjects = batch.items
+                self.relatedSubjectsCursor = batch.nextCursor
+                self.hasMoreRelatedSubjects = batch.nextCursor.hasMore
+                self.isLoadingMoreRelatedSubjects = false
                 self.rebuildRelatedCaches()
             }
         }
 
         Task {
-            guard let fetchedCharacters = try? await bgmRepo.getSubjectCharacters(subjectID: bgmId) else { return }
+            guard let page = try? await bgmRepo.getSubjectCharacters(
+                subjectID: bgmId,
+                limit: shelfPageSize,
+                offset: 0
+            ) else { return }
             await MainActor.run {
-                self.characters = fetchedCharacters
+                guard generation == shelfLoadGeneration else { return }
+                self.characters = page.data
+                self.charactersTotal = page.total
+                self.charactersNextOffset = page.data.count
+                self.hasMoreCharacters = !page.data.isEmpty && page.data.count < page.total
+                self.isLoadingMoreCharacters = false
                 self.rebuildCharacterCaches()
             }
         }
 
         Task {
-            guard let fetchedPersons = try? await bgmRepo.getSubjectPersons(subjectID: bgmId) else { return }
+            guard let page = try? await bgmRepo.getSubjectPersons(
+                subjectID: bgmId,
+                limit: shelfPageSize,
+                offset: 0
+            ) else { return }
             await MainActor.run {
-                self.persons = fetchedPersons
+                guard generation == shelfLoadGeneration else { return }
+                self.persons = page.persons
+                self.staffTotal = page.total
+                self.staffNextOffset = page.rawCount
+                self.hasMoreStaff = page.rawCount > 0 && page.rawCount < page.total
+                self.isLoadingMoreStaff = false
                 self.rebuildStaffCaches()
             }
         }
@@ -1511,12 +1569,6 @@ struct AnimeDetailView: View {
 
         await subjectTask.value
         await episodesTask.value
-        if let userCollectionTask {
-            await userCollectionTask.value
-        }
-        if let userEpisodesTask {
-            await userEpisodesTask.value
-        }
 
         await MainActor.run {
             rebuildWatchCaches()
@@ -1840,18 +1892,160 @@ struct AnimeDetailView: View {
     }
 
     private func rebuildCharacterCaches() {
-        let displayed = Array(characters.prefix(30))
-        cachedDisplayedCharacters = displayed
-        cachedDisplayedCharacterIDs = displayed.map(\.id)
+        cachedDisplayedCharacters = characters
+        cachedDisplayedCharacterIDs = characters.map(\.id)
     }
 
     private func rebuildStaffCaches() {
-        var seen = Set<String>()
-        let deduped = persons.filter { seen.insert($0.uniqueKey).inserted }
-        cachedDedupedPersons = deduped
-        let displayed = Array(deduped.prefix(30))
-        cachedDisplayedPersons = displayed
-        cachedDisplayedPersonKeys = displayed.map(\.uniqueKey)
+        cachedDisplayedPersons = persons
+        cachedDisplayedPersonKeys = persons.map(\.uniqueKey)
+    }
+
+    private func triggerLoadMoreRelatedSubjectsIfNeeded(index: Int) {
+        guard AnimeDetailMetadataBuilder.shouldTriggerHorizontalPagination(
+            currentIndex: index,
+            totalLoadedCount: relatedSubjects.count,
+            hasMore: hasMoreRelatedSubjects,
+            isLoadingMore: isLoadingMoreRelatedSubjects,
+            prefetchThreshold: shelfPrefetchThreshold
+        ) else {
+            return
+        }
+        Task {
+            await loadMoreRelatedSubjects()
+        }
+    }
+
+    private func triggerLoadMoreCharactersIfNeeded(index: Int) {
+        guard AnimeDetailMetadataBuilder.shouldTriggerHorizontalPagination(
+            currentIndex: index,
+            totalLoadedCount: cachedDisplayedCharacters.count,
+            hasMore: hasMoreCharacters,
+            isLoadingMore: isLoadingMoreCharacters,
+            prefetchThreshold: shelfPrefetchThreshold
+        ) else {
+            return
+        }
+        Task {
+            await loadMoreCharacters()
+        }
+    }
+
+    private func triggerLoadMoreStaffIfNeeded(index: Int) {
+        guard AnimeDetailMetadataBuilder.shouldTriggerHorizontalPagination(
+            currentIndex: index,
+            totalLoadedCount: cachedDisplayedPersons.count,
+            hasMore: hasMoreStaff,
+            isLoadingMore: isLoadingMoreStaff,
+            prefetchThreshold: shelfPrefetchThreshold
+        ) else {
+            return
+        }
+        Task {
+            await loadMoreStaff()
+        }
+    }
+
+    private func loadMoreRelatedSubjects() async {
+        guard !isLoadingMoreRelatedSubjects, hasMoreRelatedSubjects, relatedSubjectsCursor.hasMore else { return }
+        let generation = shelfLoadGeneration
+        let cursor = relatedSubjectsCursor
+        isLoadingMoreRelatedSubjects = true
+        defer {
+            if generation == shelfLoadGeneration {
+                isLoadingMoreRelatedSubjects = false
+            }
+        }
+
+        do {
+            let batch = try await BangumiRepository().getRelatedSubjectsBatch(
+                subjectID: bgmId,
+                cursor: cursor,
+                pageSize: shelfPageSize
+            )
+
+            await MainActor.run {
+                guard generation == shelfLoadGeneration else { return }
+                relatedSubjects.append(contentsOf: batch.items)
+                relatedSubjectsCursor = batch.nextCursor
+                hasMoreRelatedSubjects = batch.nextCursor.hasMore
+                rebuildRelatedCaches()
+            }
+        } catch {
+            print("Failed to load more related subjects: \(error)")
+        }
+    }
+
+    private func loadMoreCharacters() async {
+        guard !isLoadingMoreCharacters, hasMoreCharacters else { return }
+        let generation = shelfLoadGeneration
+        isLoadingMoreCharacters = true
+        defer {
+            if generation == shelfLoadGeneration {
+                isLoadingMoreCharacters = false
+            }
+        }
+
+        do {
+            let requestOffset = charactersNextOffset
+            let response = try await BangumiRepository().getSubjectCharacters(
+                subjectID: bgmId,
+                limit: shelfPageSize,
+                offset: requestOffset
+            )
+
+            await MainActor.run {
+                guard generation == shelfLoadGeneration else { return }
+                characters.append(contentsOf: response.data)
+                charactersNextOffset = requestOffset + response.data.count
+                charactersTotal = max(charactersTotal, response.total)
+                hasMoreCharacters = !response.data.isEmpty && charactersNextOffset < charactersTotal
+                rebuildCharacterCaches()
+            }
+        } catch {
+            print("Failed to load more characters: \(error)")
+        }
+    }
+
+    private func loadMoreStaff() async {
+        guard !isLoadingMoreStaff, hasMoreStaff else { return }
+        let generation = shelfLoadGeneration
+        isLoadingMoreStaff = true
+        defer {
+            if generation == shelfLoadGeneration {
+                isLoadingMoreStaff = false
+            }
+        }
+
+        do {
+            var remainingAttempts = 3
+            var appendedAny = false
+
+            while remainingAttempts > 0 && hasMoreStaff && !appendedAny {
+                remainingAttempts -= 1
+                let requestOffset = staffNextOffset
+                let response = try await BangumiRepository().getSubjectPersons(
+                    subjectID: bgmId,
+                    limit: shelfPageSize,
+                    offset: requestOffset
+                )
+
+                await MainActor.run {
+                    guard generation == shelfLoadGeneration else { return }
+                    if !response.persons.isEmpty {
+                        persons.append(contentsOf: response.persons)
+                        appendedAny = true
+                    }
+                    staffNextOffset = requestOffset + response.rawCount
+                    staffTotal = max(staffTotal, response.total)
+                    hasMoreStaff = response.rawCount > 0 && staffNextOffset < staffTotal
+                    rebuildStaffCaches()
+                }
+                guard generation == shelfLoadGeneration else { return }
+            }
+        } catch {
+            print("Failed to load more staff: \(error)")
+        }
     }
 
     private func loadMoreComments() async {
