@@ -630,6 +630,7 @@ private struct SidebarDetailView: View {
                 )
             case .timeline:
                 TimelineView(
+                    isSidebarVisible: columnVisibility != .detailOnly,
                     openAnimeDetail: openAnimeDetail
                 )
             case .settings:

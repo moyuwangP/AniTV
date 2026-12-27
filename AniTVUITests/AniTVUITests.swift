@@ -887,6 +887,144 @@ final class AniTVUITests: XCTestCase {
         XCTAssertTrue(isFocused(playButton), "Expected final UP to return focus cleanly to Hero play button")
     }
 
+    @MainActor
+    func testTimelineVerticalScrollDoesNotJumpFocus() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        // Pass OOBE if simulator has no profile yet
+        let oobeDeadline = Date().addingTimeInterval(35)
+        while Date() < oobeDeadline {
+            if app.buttons["作为游客继续"].exists {
+                let guestBtn = app.buttons["作为游客继续"]
+                focusElement(guestBtn, direction: .down, maxSteps: 4)
+                remote.press(.select)
+                break
+            }
+            if app.buttons["home_hero_play_button"].exists || app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        let readyDeadline = Date().addingTimeInterval(30)
+        while Date() < readyDeadline {
+            if app.buttons["home_hero_play_button"].exists || app.staticTexts["热门条目"].exists || app.staticTexts["继续观看"].exists {
+                break
+            }
+            usleep(300_000)
+        }
+
+        revealSidebar(in: app)
+        usleep(400_000)
+
+        let profileTarget = findSidebarProfileTarget(in: app)
+        XCTAssertTrue(profileTarget.waitForExistence(timeout: 5), "Expected sidebar_profile_button to exist")
+        focusElement(profileTarget, direction: .up, maxSteps: 10)
+        XCTAssertTrue(isFocused(profileTarget), "Expected focus anchored on sidebar_profile_button")
+
+        // Sidebar order from profile header: 搜索 (1), 首页 (2), 排行榜 (3), 收藏 (4), 时间线 (5)
+        for _ in 0..<5 {
+            remote.press(.down)
+            usleep(220_000)
+        }
+        remote.press(.select)
+        usleep(500_000)
+        remote.press(.right)
+
+        func focusedTimelineCard() -> (dayKey: String, index: Int)? {
+            let focused = app.buttons
+                .matching(NSPredicate(format: "identifier BEGINSWITH 'timeline_card_' AND hasFocus == true"))
+                .firstMatch
+            guard focused.exists else { return nil }
+            let parts = focused.identifier.components(separatedBy: "_")
+            guard parts.count >= 4, let idx = Int(parts.last!) else { return nil }
+            let dayKey = parts[2..<(parts.count - 1)].joined(separator: "_")
+            return (dayKey, idx)
+        }
+
+        let cardDeadline = Date().addingTimeInterval(25)
+        var startCard: (dayKey: String, index: Int)?
+        while Date() < cardDeadline {
+            if let card = focusedTimelineCard() {
+                startCard = card
+                break
+            }
+            if app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'timeline_card_'")).firstMatch.exists {
+                remote.press(.right)
+            }
+            usleep(350_000)
+        }
+        guard let initial = startCard else {
+            XCTFail("Expected a timeline_card_ button to gain focus")
+            return
+        }
+
+        // Wait for single-shot initial focus redirect to settle on the 2nd visible column (latest aired episode)
+        usleep(500_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_timeline_initial.png")
+        )
+        let focusedInitial = app.buttons
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'timeline_card_' AND hasFocus == true"))
+            .firstMatch
+        XCTAssertTrue(focusedInitial.exists, "Expected a timeline card to remain focused after initial redirect")
+        XCTAssertGreaterThan(
+            focusedInitial.frame.minX,
+            400,
+            "Expected initial Timeline focus to land in the 2nd visible column (latest aired episode), not leftmost column; frame=\(focusedInitial.frame)"
+        )
+        let settledInitial = focusedTimelineCard() ?? initial
+
+        // Rapidly press Down 4 times (faster than the old 0.22s scrollTo animation)
+        for _ in 0..<4 {
+            remote.press(.down)
+            usleep(180_000)
+        }
+        usleep(350_000)
+        guard let afterDown = focusedTimelineCard() else {
+            XCTFail("Expected focus to remain on a timeline card after rapid Down presses")
+            return
+        }
+        XCTAssertEqual(afterDown.dayKey, settledInitial.dayKey, "Expected rapid Down presses to stay in the same day column")
+        XCTAssertGreaterThanOrEqual(afterDown.index, settledInitial.index, "Expected Down presses not to jump backward")
+
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_timeline_verify.png")
+        )
+
+        // Step Up 1-by-1 and verify no cross-column jump or skipping
+        var prevIndex = afterDown.index
+        for step in 1...4 {
+            remote.press(.up)
+            usleep(220_000)
+            guard let current = focusedTimelineCard() else {
+                XCTFail("Expected focus to remain on a timeline card on Up step \(step)")
+                return
+            }
+            XCTAssertEqual(current.dayKey, settledInitial.dayKey, "Expected Up step \(step) to stay in day column \(settledInitial.dayKey), got \(current.dayKey)")
+            XCTAssertLessThanOrEqual(current.index, prevIndex, "Expected Up step \(step) not to jump downward")
+            XCTAssertLessThanOrEqual(prevIndex - current.index, 1, "Expected Up step \(step) not to skip cards (from \(prevIndex) to \(current.index))")
+            prevIndex = current.index
+        }
+
+        // Scroll horizontally right across 3 day columns and verify the entire card (not just poster) is fully onscreen
+        for _ in 0..<3 {
+            remote.press(.right)
+            usleep(350_000)
+        }
+        usleep(350_000)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(
+            to: URL(fileURLWithPath: "/tmp/anitv_timeline_right_verify.png")
+        )
+        let focusedRight = app.buttons
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'timeline_card_' AND hasFocus == true"))
+            .firstMatch
+        XCTAssertTrue(focusedRight.exists, "Expected a timeline card to remain focused after scrolling right")
+        XCTAssertGreaterThanOrEqual(focusedRight.frame.width, 400, "Expected full-width card to own focus")
+        XCTAssertLessThanOrEqual(focusedRight.frame.maxX, 1922, "Expected entire focused card to scroll onto screen without clipping right edge; frame=\(focusedRight.frame)")
+    }
+
     // MARK: - Navigation Helpers
 
     @MainActor
